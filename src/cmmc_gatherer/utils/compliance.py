@@ -53,8 +53,8 @@ class ComplianceScorer:
     # see exactly what was measured, how much it counted, and what it scored.
     DIMENSION_DESCRIPTIONS = {
         'firewall': "Windows Firewall enabled across all profiles (Domain/Private/Public) on on-prem endpoints, plus real per-device firewall status for Intune-managed cloud devices.",
-        'antivirus': "Antivirus / Windows Defender real-time protection active on on-prem endpoints.",
-        'updates': "On-prem endpoints have installed patch/hotfix history recorded (presence check, not recency).",
+        'antivirus': "Antivirus / Windows Defender real-time protection active on on-prem endpoints, plus real per-device real-time protection status for Intune-managed cloud devices.",
+        'updates': "Patch management coverage. Cloud/Intune-managed environments are scored on Windows Update Ring policy configuration — quality-update deferral window (≤7 days) and automatic installation mode. On-prem endpoints are scored on installed patch/hotfix history (presence check, not recency).",
         'policies': "Local security policy, UAC, audit policy, Conditional Access, and Intune configuration profiles meeting their individual baselines.",
         'event_logging': "Ratio of Critical/Error security events to total events collected (lower ratio scores higher).",
         'ad_security': "AD/Entra accounts that are either disabled or not stale (i.e. actively used and appropriately managed).",
@@ -185,24 +185,79 @@ class ComplianceScorer:
 
     @classmethod
     def _score_antivirus(cls, artifacts: ArtifactCollection) -> Optional[int]:
-        applicable = [ep for ep in artifacts.endpoints
-                      if ep.antivirus_status is not None and cls._is_scoreable_endpoint(ep)]
-        if not applicable:
+        """Blends on-prem antivirus status with real, per-device cloud
+        (Intune-managed) real-time protection status — the latter from
+        windowsProtectionState (see intune_device_collector.py's
+        _check_realtime_protection, stored as
+        metadata['defender_realtime_protection_enabled']), mirroring the
+        exact on-prem+cloud blend _score_firewall already does. Closes the
+        same "always N/A for cloud-only tenants" gap firewall had — this
+        dimension used to only ever look at ep.antivirus_status, which is
+        deliberately left None for every cloud device (see
+        intune_device_collector.py's _map()), so a cloud-only tenant could
+        never score anything but N/A here regardless of real Defender data.
+        """
+        onprem_applicable = [ep for ep in artifacts.endpoints
+                              if ep.antivirus_status is not None and cls._is_scoreable_endpoint(ep)]
+        onprem_scores = [100 if ep.antivirus_status == "Active" else 0 for ep in onprem_applicable]
+
+        # True/False from windowsProtectionState is a real, confirmed
+        # observed state (not compliance-POLICY intent) — scored directly,
+        # same confidence level as firewall's Enabled/Disabled. None (not
+        # checked, or the per-device lookup itself failed) is excluded from
+        # scoring entirely rather than guessed at, same "never guess"
+        # discipline as everywhere else in this scorer.
+        cloud_scores = []
+        for ep in artifacts.endpoints:
+            if ep.antivirus_status is not None or not cls._is_scoreable_endpoint(ep):
+                continue
+            rtp = (ep.metadata or {}).get('defender_realtime_protection_enabled')
+            if rtp is True:
+                cloud_scores.append(100)
+            elif rtp is False:
+                cloud_scores.append(0)
+
+        all_scores = onprem_scores + cloud_scores
+        if not all_scores:
             return None
-        active = sum(1 for ep in applicable if ep.antivirus_status == "Active")
-        return int((active / len(applicable)) * 100)
+        return int(sum(all_scores) / len(all_scores))
 
     @classmethod
     def _score_updates(cls, artifacts: ArtifactCollection) -> Optional[int]:
-        # NOTE: this only checks whether ANY hotfix history was collected, not
-        # whether the endpoint is current against the latest available patches
-        # — real recency-based patch scoring needs an external patch-baseline
-        # source and is a good candidate for a future enhancement.
-        applicable = cls._onprem_endpoints(artifacts)
-        if not applicable:
+        """Blends on-prem patch history with Intune Update Ring policy
+        configuration — the latter proves the organization HAS a managed
+        patch deployment process for cloud-managed devices (deferral
+        window, automatic installation mode), which is the control-existence
+        evidence SI.L1-3.14.1 calls for.
+
+        On-prem: per-endpoint presence of installed patch/hotfix history.
+        Cloud: per-setting pass/fail on scoreable Update Ring settings
+        (QualityUpdateDeferralDays, AutomaticUpdateMode — same rules
+        already used in _map_update_ring_policy).  FeatureUpdateDeferralDays
+        is informational-only ("Configured" status) and excluded here,
+        same as the generic _policy_passes logic already does.
+        """
+        # On-prem: same as before — presence check, not recency
+        onprem = cls._onprem_endpoints(artifacts)
+        onprem_scores = [100 if ep.installed_updates else 0 for ep in onprem]
+
+        # Cloud: Intune Update Ring policies — only the settings that
+        # have a real pass/fail verdict (status Enabled/Disabled), not
+        # informational-only ones (status "Configured").
+        cloud_scores: list[int] = []
+        for p in artifacts.policies:
+            if p.policy_type != "Intune Update Ring":
+                continue
+            if p.status == "Enabled":
+                cloud_scores.append(100)
+            elif p.status == "Disabled":
+                cloud_scores.append(0)
+            # "Configured" (e.g. FeatureUpdateDeferralDays) — skip
+
+        all_scores = onprem_scores + cloud_scores
+        if not all_scores:
             return None
-        patched = sum(1 for ep in applicable if ep.installed_updates)
-        return int((patched / len(applicable)) * 100)
+        return int(sum(all_scores) / len(all_scores))
 
     # -- policy dimension ------------------------------------------------------
 
@@ -226,6 +281,19 @@ class ComplianceScorer:
             'MinimumPasswordLength': lambda v: v >= 14,
             'PasswordHistorySize': lambda v: v >= 5,
             'LockoutBadCount': lambda v: 0 < v <= 5,
+            # Session lock after inactivity (AC.L2-3.1.10). Value is in
+            # minutes; must be >0 (actually enforced) and <=15 (reasonable
+            # upper bound — NIST 800-171 says "after a defined period",
+            # 15 minutes is a widely accepted threshold).
+            'MaxInactivityTimeDeviceLock': lambda v: 0 < v <= 15,
+            # Password complexity (IA.L2-3.5.7). DeviceLock CSP values:
+            #   0 = digits only, 1 = digits+lower, 2 = +upper,
+            #   3 = +special, 4 = AD complexity (3 of 4 categories).
+            # Value >= 3 satisfies CMMC L2 complexity requirements.
+            'PasswordComplexity': lambda v: v >= 3,
+            # Minimum password age (IA.L2-3.5.8). Must be >0 days to
+            # prevent users from cycling through password history.
+            'MinimumPasswordAge': lambda v: v > 0,
         }
         if p.policy_name in thresholds:
             try:
@@ -252,15 +320,24 @@ class ComplianceScorer:
 
     # -- event logging dimension ------------------------------------------------
 
+    # Sources that are NOT operational security events — they're separate
+    # evidence categories that happen to share the SecurityEvent model. If
+    # they were counted in the Critical/Error ratio, they'd drag the
+    # event_logging score down for reasons that have nothing to do with
+    # the health of the tenant's security logging.
+    _EVENT_LOGGING_EXCLUDED_SOURCES = ('MDE Threat & Vulnerability Management',)
+
     @classmethod
     def _score_event_logging(cls, artifacts: ArtifactCollection) -> Optional[int]:
         # No events could mean "logging works and nothing bad happened" or
         # "logging is broken" — we can't tell from the artifact alone, so we
         # deliberately return None (not 0, not 100) rather than guess.
-        if not artifacts.security_events:
+        scoreable = [e for e in artifacts.security_events
+                     if e.source not in cls._EVENT_LOGGING_EXCLUDED_SOURCES]
+        if not scoreable:
             return None
-        critical = sum(1 for e in artifacts.security_events if e.level in ('Critical', 'Error'))
-        ratio = critical / len(artifacts.security_events)
+        critical = sum(1 for e in scoreable if e.level in ('Critical', 'Error'))
+        ratio = critical / len(scoreable)
         return int(max(0, 100 - (ratio * 100)))
 
     # -- AD / identity security dimension ---------------------------------------

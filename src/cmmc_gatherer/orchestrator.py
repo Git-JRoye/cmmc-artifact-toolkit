@@ -28,15 +28,12 @@ from .cloud.graph import GraphClient, MdeClient, build_auth_provider
 from .collectors.cloud.cloud_event_collector import CloudSecurityEventCollector
 from .collectors.cloud.cloud_policy_collector import CloudPolicyCollector
 from .collectors.cloud.defender_device_collector import DefenderDeviceCollector
-from .collectors.cloud.mde_alert_collector import MdeAlertCollector
-from .collectors.cloud.mde_baseline_collector import MdeBaselineCollector
-from .collectors.cloud.mde_remediation_collector import MdeRemediationCollector
-from .collectors.cloud.mde_secure_config_collector import MdeSecureConfigCollector
-from .collectors.cloud.mde_vulnerability_collector import MdeVulnerabilityCollector
 from .collectors.cloud.entra_identity_collector import EntraIdentityCollector
+from .collectors.cloud.mde_alert_collector import MdeAlertCollector
 from .collectors.cloud.service_principal_collector import ServicePrincipalCollector
 from .collectors.cloud.intune_rbac_collector import IntuneRbacCollector
 from .collectors.cloud.intune_device_collector import IntuneDeviceCollector
+from .collectors.cloud.mde_vulnerability_collector import MdeVulnerabilityCollector
 from .collectors.onprem.ad_collector import ActiveDirectoryCollector
 from .collectors.onprem.endpoint_collector import EndpointCollector
 from .collectors.onprem.event_log_collector import EventLogCollector
@@ -380,52 +377,34 @@ class TenantOrchestrator:
         else:
             self._apply_mde_atp_data(endpoints, {}, lookup_failed=True)
 
-        # ── Additional MDE collectors ────────────────────────────────────
-        # Each is isolated: a failure in one never prevents the others from
-        # running. All require a working MdeClient — if MDE auth failed
-        # above (mde_client is None), these are skipped entirely rather
-        # than repeating the same auth failure 4 more times.
+        # -- MDE Alerts & Incidents --
+        # Isolated from device collection: uses the same mde_client but a
+        # different API endpoint (/api/alerts + /api/incidents vs. /api/machines).
+        # Failure here never affects device health data or any other collector.
+        # Requires WindowsDefenderATP -> Alert.Read.All for alerts. For
+        # incidents, tries Incident.Read.All (WindowsDefenderATP) first;
+        # if that returns 403, falls back to SecurityIncident.Read.All
+        # (Graph) via the graph client passed here.
+        events_mde_alerts: List = []
         if mde_client is not None:
             try:
-                events_mde_alerts = MdeAlertCollector(mde_client).collect()
+                events_mde_alerts = MdeAlertCollector(mde_client, graph=graph).collect()
             except Exception as e:
-                logger.error("[%s] MDE alert collector failed: %s", profile.tenant_key, e)
+                logger.error("[%s] MDE alert/incident collector failed: %s", profile.tenant_key, e)
                 errors.append(f"mde_alerts: {e}")
-                events_mde_alerts = []
 
+        # -- MDE Vulnerability Management (TVM) --
+        # Critical & High CVEs from TVM, capped at 25 — enough to prove the
+        # vulnerability management program is active without dumping every CVE.
+        # Requires Vulnerability.Read.All (WindowsDefenderATP). Non-fatal if
+        # the permission isn't granted — not every tenant will have it.
+        events_mde_vulns: List = []
+        if mde_client is not None:
             try:
                 events_mde_vulns = MdeVulnerabilityCollector(mde_client).collect()
             except Exception as e:
                 logger.error("[%s] MDE vulnerability collector failed: %s", profile.tenant_key, e)
                 errors.append(f"mde_vulnerabilities: {e}")
-                events_mde_vulns = []
-
-            try:
-                events_mde_remediation = MdeRemediationCollector(mde_client).collect()
-            except Exception as e:
-                logger.error("[%s] MDE remediation collector failed: %s", profile.tenant_key, e)
-                errors.append(f"mde_remediation: {e}")
-                events_mde_remediation = []
-
-            try:
-                policies_mde_config = MdeSecureConfigCollector(mde_client).collect()
-            except Exception as e:
-                logger.error("[%s] MDE secure config collector failed: %s", profile.tenant_key, e)
-                errors.append(f"mde_secure_config: {e}")
-                policies_mde_config = []
-
-            try:
-                policies_mde_baseline = MdeBaselineCollector(mde_client).collect()
-            except Exception as e:
-                logger.error("[%s] MDE baseline collector failed: %s", profile.tenant_key, e)
-                errors.append(f"mde_baseline: {e}")
-                policies_mde_baseline = []
-        else:
-            events_mde_alerts = []
-            events_mde_vulns = []
-            events_mde_remediation = []
-            policies_mde_config = []
-            policies_mde_baseline = []
 
         ad_objects: List = []
         try:
@@ -460,9 +439,13 @@ class TenantOrchestrator:
             logger.error("[%s] Cloud policy collector failed: %s", profile.tenant_key, e)
             errors.append(f"cloud_policies: {e}")
 
-        # Merge MDE-sourced events and policies into the main lists
-        events += events_mde_alerts + events_mde_vulns + events_mde_remediation
-        policies += policies_mde_config + policies_mde_baseline
+        # Merge MDE alerts/incidents and vulnerability findings into the main
+        # events list — they flow into ArtifactCollection.security_events but
+        # are displayed in their own dedicated report sections (distinguished
+        # by source: 'Microsoft Defender for Endpoint Alerts' for alerts,
+        # 'MDE Threat & Vulnerability Management' for TVM findings).
+        events += events_mde_alerts
+        events += events_mde_vulns
 
         return endpoints, ad_objects, events, policies, errors
 

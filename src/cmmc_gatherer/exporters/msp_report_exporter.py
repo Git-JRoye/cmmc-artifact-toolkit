@@ -110,7 +110,13 @@ logger = logging.getLogger(__name__)
 # (or vice versa) in either place.
 _CLOUD_POLICY_TYPES = ('Conditional Access', 'Intune Configuration Profile')
 _CLOUD_EVENT_SOURCES = ('Entra Sign-In Logs', 'Entra Directory Audit Logs', 'Microsoft Graph Security Alerts',
-                        'Intune Device Sanitization Events')
+                        'Intune Device Sanitization Events', 'Microsoft Defender for Endpoint Alerts',
+                        'MDE Incidents', 'MDE Threat & Vulnerability Management')
+
+# MDE sources that get their own dedicated report section — excluded from
+# the generic Security Events section to avoid double-display.
+_MDE_EVENT_SOURCES = ('Microsoft Defender for Endpoint Alerts', 'MDE Incidents',
+                      'MDE Threat & Vulnerability Management')
 
 # Shared stylesheet for both the main report and the standalone software
 # inventory page, so a visual change (or the "make it look more
@@ -126,7 +132,7 @@ _BASE_CSS = """
                       font-size: 2em; font-weight: normal; letter-spacing: 0.3px; }
         .header .subtitle { font-size: 1em; color: #94a3b8; margin-top: 6px;
                              text-transform: uppercase; letter-spacing: 1.5px; }
-        .content { max-width: 920px; margin: 0 auto; padding: 40px 30px; }
+        .content { max-width: 98%; margin: 0 auto; padding: 40px 30px; }
         .section { margin: 34px 0; page-break-inside: avoid; }
         .section h2 { font-family: Georgia, 'Times New Roman', serif; font-weight: normal;
                        font-size: 1.3em; color: #1e293b; border-bottom: 1px solid #cbd5e1;
@@ -185,6 +191,44 @@ _BASE_CSS = """
         .domain-nav a:hover { border-bottom-style: solid; }
         details summary { cursor: pointer; color: #2c4a6b; font-size: 0.92em; }
         .back-link { display: inline-block; margin-bottom: 20px; font-size: 0.92em; }
+
+        /* Print / "Save as PDF" support. The widest tables in this report
+           (Cloud-Managed Devices has 12 columns; AD Users has 7, several
+           with long free-text values) simply don't fit an 8.5in portrait
+           page at the on-screen 920px layout — the browser doesn't shrink
+           content to fit, it clips whatever runs past the page edge, which
+           is why columns went missing when printed. Fixed here, once, for
+           every page that shares this stylesheet, rather than relying on
+           someone remembering to pick "Landscape" + a custom scale in the
+           print dialog each time:
+             - @page forces landscape, which on Letter/A4 roughly doubles
+               the usable width (11in vs 8.5in) — the single biggest factor
+               in whether a wide table fits.
+             - The 920px on-screen width cap is lifted so content uses the
+               full printable page width instead of a fixed pixel value
+               that has no relationship to the physical page.
+             - Table font-size/padding shrink (screen values are sized for
+               comfortable on-screen reading, not for fitting 12 columns on
+               paper) and long unbroken values (hostnames, GUIDs, the
+               comma-joined auth-method lists) are allowed to wrap instead
+               of forcing the table wider than the page.
+             - tr avoids splitting across a page break — a row cut in half
+               between two pages is hard to read even when nothing is
+               technically missing. */
+        @page { size: landscape; margin: 0.4in; }
+        @media print {
+            .content { max-width: 100%; padding: 6px 10px; }
+            table { font-size: 0.68em; table-layout: auto; }
+            th, td { padding: 4px 5px; }
+            /* Only data cells get word-break — header labels are short,
+               controlled text (e.g. "OWNERSHIP") that looks worse broken
+               mid-word than left to size its own column slightly wider;
+               td values (emails, GUIDs, comma-joined lists) are the ones
+               genuinely long enough to need forced wrapping. */
+            td { word-break: break-word; }
+            tr { page-break-inside: avoid; }
+            .back-link { display: none; }
+        }
 """
 
 
@@ -214,6 +258,7 @@ class MSPReportExporter(ExporterBase):
             health_path = f"{base}_health{ext}"
             apps_path = f"{base}_apps{ext}"
             policies_path = f"{base}_policies{ext}"
+            findings_path = f"{base}_findings{ext}"
             main_filename = os.path.basename(output_path)
             software_filename = os.path.basename(software_path)
             health_filename = os.path.basename(health_path)
@@ -286,6 +331,22 @@ class MSPReportExporter(ExporterBase):
                 f.write(health_html)
             logger.info(f"Exported collection health log: {health_path}")
 
+            # Always written, same "never silently absent" reasoning as the
+            # collection health page above — a clean "no findings this run"
+            # page is itself meaningful. Deliberately NOT linked from the
+            # main report (no findings_href passed to _generate_msp_report
+            # above) and NOT referenced by filename anywhere in it: this is
+            # MSP-internal remediation guidance, not evidence to hand to a
+            # client's assessor, so the main report — the document that
+            # actually goes to the assessor — carries no trace of this
+            # file's existence.
+            findings_html = self._generate_findings_recommendations_page(
+                artifacts, customer_name, assessment_id, back_href=main_filename,
+            )
+            with open(findings_path, 'w', encoding='utf-8') as f:
+                f.write(findings_html)
+            logger.info(f"Exported findings and recommendations: {findings_path}")
+
             return True
         except Exception as e:
             logger.error(f"MSP report export failed: {e}")
@@ -328,7 +389,6 @@ class MSPReportExporter(ExporterBase):
     ) -> str:
         compliance_score = ComplianceScorer.calculate_overall_score(artifacts)
         coverage = ComplianceScorer.calculate_coverage(artifacts)
-        findings = self._generate_findings(artifacts)
         onprem_eps = self._onprem_endpoints(artifacts)
         cloud_eps = self._cloud_endpoints(artifacts)
 
@@ -452,7 +512,8 @@ class MSPReportExporter(ExporterBase):
             <table>
                 <tr>
                     <th>Hostname</th><th>IP Address</th><th>OS Version</th>
-                    <th>Firewall</th><th>Antivirus</th><th>Also Cloud-Managed (Intune)</th>
+                    <th>Firewall</th><th>Antivirus</th><th>MDE Onboarded</th><th>Sensor Health</th>
+                    <th>Also Cloud-Managed (Intune)</th>
                     <th>Installed Software</th>
                 </tr>
 """
@@ -477,9 +538,11 @@ class MSPReportExporter(ExporterBase):
                     cloud_cell = '<span class="na">No</span>'
                 html += (
                     f"                <tr><td>{ep.hostname}{self._asset_category_note(ep)}</td><td>{ep.ip_address}</td>"
-                    f"<td>{ep.os_version}</td>"
+                    f"<td>{self._friendly_os_version(ep.os_version)}</td>"
                     f"<td><span class=\"{fw_color}\">{ep.firewall_status or 'Unknown'}{fw_note}</span></td>"
                     f"<td><span class=\"{av_color}\">{ep.antivirus_status or 'Unknown'}</span></td>"
+                    f"<td>{self._mde_onboarding_cell(ep)}</td>"
+                    f"<td>{self._mde_sensor_health_cell(ep)}</td>"
                     f"<td>{cloud_cell}</td>"
                     f"<td>{self._software_cell(ep, software_href)}</td>"
                     f"</tr>\n"
@@ -494,6 +557,7 @@ class MSPReportExporter(ExporterBase):
                 <tr>
                     <th>Hostname</th><th>OS Version</th><th>Compliance State</th>
                     <th>Encrypted</th><th>Recovery Key Escrowed</th><th>Firewall</th><th>Real-Time Protection</th>
+                    <th>MDE Onboarded</th><th>Sensor Health</th>
                     <th>Management State</th><th>Ownership</th><th>Owner</th>
                     <th>Installed Software</th>
                 </tr>
@@ -548,12 +612,14 @@ class MSPReportExporter(ExporterBase):
                     ownership_cell = '<span class="na">Unknown</span>'
 
                 html += (
-                    f"                <tr><td>{ep.hostname}{self._asset_category_note(ep)}</td><td>{ep.os_version}</td>"
+                    f"                <tr><td>{ep.hostname}{self._asset_category_note(ep)}</td><td>{self._friendly_os_version(ep.os_version)}</td>"
                     f"<td><span class=\"{comp_color}\">{meta.get('compliance_state', 'Unknown')}</span></td>"
                     f"<td><span class=\"{enc_color}\">{enc}</span></td>"
                     f"<td>{escrow_cell}</td>"
                     f"<td>{fw_cell}</td>"
                     f"<td>{rtp_cell}</td>"
+                    f"<td>{self._mde_onboarding_cell(ep)}</td>"
+                    f"<td>{self._mde_sensor_health_cell(ep)}</td>"
                     f"<td>{meta.get('management_state', 'Unknown')}</td>"
                     f"<td>{ownership_cell}</td>"
                     f"<td>{meta.get('owner_upn', 'Unknown')}</td>"
@@ -637,7 +703,7 @@ class MSPReportExporter(ExporterBase):
                 elif auth_lookup_failed:
                     auth_cell = '<span class="status-warn">Lookup failed</span>'
                 elif auth_details:
-                    auth_cell = ', '.join(auth_details)
+                    auth_cell = ', '.join(dict.fromkeys(auth_details))
                 else:
                     auth_cell = '<span class="na">None registered</span>'
 
@@ -731,24 +797,6 @@ class MSPReportExporter(ExporterBase):
                 )
             html += "            </table>\n        </div>\n"
 
-        html += """        <div class="section">
-            <h2>Findings &amp; Recommendations</h2>
-"""
-        for finding in findings:
-            finding_class = "finding critical" if finding['severity'] == 'Critical' else "finding"
-            if finding['severity'] == 'Resolved':
-                finding_class = "finding resolved"
-            html += (
-                f"            <div class=\"{finding_class}\">\n"
-                f"                <h4>{finding['title']}</h4>\n"
-                f"                <p><strong>Severity:</strong> {finding['severity']}</p>\n"
-                f"                <p><strong>Description:</strong> {finding['description']}</p>\n"
-                f"            </div>\n"
-                f"            <div class=\"recommendation\">"
-                f"<strong>Recommendation:</strong> {finding['recommendation']}</div>\n"
-            )
-        html += "        </div>\n"
-
         if artifacts.policies:
             mapped_policies = [p for p in artifacts.policies if cm.controls_for_policy(p.policy_name, p.policy_type)]
             unmapped_count = len(artifacts.policies) - len(mapped_policies)
@@ -768,6 +816,8 @@ class MSPReportExporter(ExporterBase):
 """
 
         html += self._generate_software_summary_link_html(artifacts, present_evidence, software_href)
+        html += self._generate_mde_alerts_html(artifacts, present_evidence)
+        html += self._generate_mde_vulnerabilities_html(artifacts, present_evidence)
         html += self._generate_security_events_html(artifacts, present_evidence)
 
         scope_items = []
@@ -775,8 +825,12 @@ class MSPReportExporter(ExporterBase):
             scope_items.append("Windows endpoint security configurations")
         if any(e.source not in _CLOUD_EVENT_SOURCES for e in artifacts.security_events):
             scope_items.append("Windows security event logging and monitoring")
-        if any(e.source in _CLOUD_EVENT_SOURCES for e in artifacts.security_events):
+        if any(e.source in _CLOUD_EVENT_SOURCES and e.source not in _MDE_EVENT_SOURCES for e in artifacts.security_events):
             scope_items.append("Entra sign-in and directory audit log review")
+        if any(e.source in _MDE_EVENT_SOURCES and e.source != 'MDE Threat & Vulnerability Management' for e in artifacts.security_events):
+            scope_items.append("Microsoft Defender for Endpoint alert and incident lifecycle review")
+        if any(e.source == 'MDE Threat & Vulnerability Management' for e in artifacts.security_events):
+            scope_items.append("Microsoft Defender for Endpoint Threat & Vulnerability Management program review")
         if any(p.policy_type == 'Local Security Policy' for p in artifacts.policies):
             scope_items.append("Local security and account lockout policy")
         if any(p.policy_type == 'Group Policy' for p in artifacts.policies):
@@ -851,6 +905,12 @@ class MSPReportExporter(ExporterBase):
         'high_privilege_app_permission': 'sec-enterprise-apps',
         'security_alerts': 'sec-security-events',
         'device_sanitization_events': 'sec-security-events',
+        'mde_alerts_lifecycle': 'sec-mde-alerts',
+        'mde_attack_detection': 'sec-mde-alerts',
+        'mde_unauthorized_use_detection': 'sec-mde-alerts',
+        'mde_incident_handling': 'sec-mde-alerts',
+        'mde_incident_reporting': 'sec-mde-alerts',
+        'mde_vulnerability_findings': 'sec-mde-vulnerabilities',
         'auth_method_detail': 'sec-ad-users',
         'intune_rbac_assignment': 'sec-intune-rbac',
         'app_protection_policy': 'sec-policy-compliance',
@@ -961,6 +1021,23 @@ class MSPReportExporter(ExporterBase):
 
         if any(p.policy_type == 'Intune App Protection Policy' for p in artifacts.policies):
             present.append('app_protection_policy')
+
+        # MDE Alerts & Incidents — dedicated evidence keys for the alert
+        # lifecycle and incident handling sections. Distinguished by source
+        # name so they don't false-trigger from Graph Security Alerts.
+        has_mde_alerts = any(e.source == 'Microsoft Defender for Endpoint Alerts' for e in artifacts.security_events)
+        has_mde_incidents = any(e.source == 'MDE Incidents' for e in artifacts.security_events)
+        if has_mde_alerts or has_mde_incidents:
+            present.append('mde_alerts_lifecycle')
+            present.append('mde_attack_detection')
+            present.append('mde_unauthorized_use_detection')
+            present.append('mde_incident_handling')
+        if has_mde_incidents:
+            present.append('mde_incident_reporting')
+
+        # MDE TVM — vulnerability management program evidence
+        if any(e.source == 'MDE Threat & Vulnerability Management' for e in artifacts.security_events):
+            present.append('mde_vulnerability_findings')
 
         return present
 
@@ -1716,30 +1793,468 @@ class MSPReportExporter(ExporterBase):
 </body>
 </html>"""
 
+    def _generate_findings_recommendations_page(self, artifacts: Any, customer_name: Optional[str],
+                                                  assessment_id: Optional[str], back_href: str) -> str:
+        """Standalone findings & recommendations page — moved out of the main
+        compliance report entirely (not linked from it either) since this
+        content is MSP-internal remediation guidance, not evidence an
+        auditor/assessor needs: an assessor evaluates the underlying data
+        (endpoint status, policy compliance, AD security, etc.) directly,
+        not an MSP's own prioritized to-do list for fixing what it found.
+        The main report's own data sections (Infrastructure Overview,
+        On-Prem/Cloud device tables, Policy Compliance, Security Events,
+        etc.) already show every finding's underlying evidence; this page
+        exists purely so the MSP has somewhere to keep the
+        severity/description/recommendation writeup for their own internal
+        use, without that advisory content leaking into what gets handed
+        to a client's assessor.
+        """
+        customer_name = customer_name or "Unnamed Customer"
+        assessment_id = assessment_id or "CMMC-" + datetime.now().strftime("%Y%m%d%H%M%S")
+        findings = self._generate_findings(artifacts)
+
+        rows = []
+        for finding in findings:
+            finding_class = "finding critical" if finding['severity'] == 'Critical' else "finding"
+            if finding['severity'] == 'Resolved':
+                finding_class = "finding resolved"
+            rows.append(
+                f"            <div class=\"{finding_class}\">\n"
+                f"                <h4>{finding['title']}</h4>\n"
+                f"                <p><strong>Severity:</strong> {finding['severity']}</p>\n"
+                f"                <p><strong>Description:</strong> {finding['description']}</p>\n"
+                f"            </div>\n"
+                f"            <div class=\"recommendation\">"
+                f"<strong>Recommendation:</strong> {finding['recommendation']}</div>\n"
+            )
+
+        return f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Supplemental Findings &amp; Recommendations — {customer_name}</title>
+    <style>{_BASE_CSS}</style>
+</head>
+<body>
+    <div class="header">
+        <h1>Supplemental Findings &amp; Recommendations</h1>
+        <div class="subtitle">{customer_name} — {assessment_id} — For OSA Internal Use Only</div>
+    </div>
+    <div class="content">
+        <div style="margin-bottom:16px;padding:14px 18px;background:#fff8e1;border:1px solid #ffe082;border-left:4px solid #ffa000;font-size:0.92em;">
+            <strong>NOT PART OF THE CMMC ASSESSMENT.</strong> This document is a supplementary
+            resource provided separately from the assessment evidence report. It identifies
+            potential gaps observed during evidence collection and is intended for the
+            Organization Seeking Assessment (OSA) to use at their discretion for internal
+            remediation planning. This document should not be submitted as assessment evidence
+            or provided to the assessor/C3PAO.
+        </div>
+        <p class="back-link"><a href="{back_href}">&larr; Back to main compliance report</a></p>
+        <div class="section" id="sec-findings-recommendations">
+            <h2>Findings &amp; Recommendations</h2>
+{"".join(rows)}
+        </div>
+        <p class="back-link"><a href="{back_href}">&larr; Back to main compliance report</a></p>
+    </div>
+</body>
+</html>"""
+
+    def _generate_mde_alerts_html(self, artifacts: Any, present_evidence: List[str]) -> str:
+        """Dedicated MDE Alerts & Incidents section — separated from the
+        generic Security Events section because MDE provides structured
+        investigation lifecycle data (alert status, investigation state,
+        classification, determination, detection source) that deserves
+        its own display matching the Defender portal's Alerts and
+        Incidents views.
+
+        Shows:
+          1. Alert summary by severity and category
+          2. Alert detail table: name, severity, status, investigation
+             state, category, detection source, device, timeline
+          3. Incident summary by severity and status
+          4. Incident detail table: name, severity, status, categories,
+             alert count, detection sources, timeline
+        """
+        mde_alerts = [e for e in artifacts.security_events
+                      if e.source == 'Microsoft Defender for Endpoint Alerts']
+        mde_incidents = [e for e in artifacts.security_events
+                         if e.source == 'MDE Incidents']
+
+        if not mde_alerts and not mde_incidents:
+            return ""
+
+        badge = self._satisfies_badge_html(
+            ['mde_alerts_lifecycle', 'mde_attack_detection', 'mde_unauthorized_use_detection',
+             'mde_incident_handling', 'mde_incident_reporting'],
+            present_evidence,
+        )
+
+        html = f"""        <div class="section" id="sec-mde-alerts">
+            <h2>MDE Alerts &amp; Incidents</h2>
+            {badge}
+            <p>Microsoft Defender for Endpoint alert and incident data showing
+            detection, investigation, and resolution lifecycle — evidence for
+            SI.L2-3.14.3 (Security Alerts &amp; Advisories), IR.L2-3.6.1
+            (Incident Handling), and IR.L2-3.6.2 (Incident Reporting).</p>
+"""
+
+        # ── Alerts Section ────────────────────────────────────────────────
+        if mde_alerts:
+            # Summary tables: by severity and by category
+            by_severity: Dict[str, int] = {}
+            by_category: Dict[str, int] = {}
+            by_status: Dict[str, int] = {}
+            by_detection: Dict[str, int] = {}
+            for e in mde_alerts:
+                sev = (e.event_data or {}).get('severity', 'Unknown')
+                cat = (e.event_data or {}).get('category', 'Unknown')
+                st = (e.event_data or {}).get('status', 'Unknown')
+                det = (e.event_data or {}).get('detection_source', 'Unknown')
+                by_severity[sev] = by_severity.get(sev, 0) + 1
+                by_category[cat] = by_category.get(cat, 0) + 1
+                by_status[st] = by_status.get(st, 0) + 1
+                by_detection[det] = by_detection.get(det, 0) + 1
+
+            sev_order = ['High', 'Medium', 'Low', 'Informational']
+            sev_rows = ""
+            for sev in sev_order:
+                if sev in by_severity:
+                    color = {'High': 'status-bad', 'Medium': 'status-warn', 'Low': 'status-neutral', 'Informational': 'status-neutral'}.get(sev, '')
+                    sev_rows += f'                    <tr><td><span class="{color}">{sev}</span></td><td style="text-align:right">{by_severity[sev]}</td></tr>\n'
+            for sev, count in sorted(by_severity.items(), key=lambda kv: -kv[1]):
+                if sev not in sev_order:
+                    sev_rows += f'                    <tr><td>{sev}</td><td style="text-align:right">{count}</td></tr>\n'
+
+            cat_rows = "".join(
+                f'                    <tr><td>{cat}</td><td style="text-align:right">{count}</td></tr>\n'
+                for cat, count in sorted(by_category.items(), key=lambda kv: -kv[1])
+            )
+            status_rows = "".join(
+                f'                    <tr><td>{st}</td><td style="text-align:right">{count}</td></tr>\n'
+                for st, count in sorted(by_status.items(), key=lambda kv: -kv[1])
+            )
+            detection_rows = "".join(
+                f'                    <tr><td>{det}</td><td style="text-align:right">{count}</td></tr>\n'
+                for det, count in sorted(by_detection.items(), key=lambda kv: -kv[1])
+            )
+
+            html += f"""            <h3>Alerts ({len(mde_alerts)})</h3>
+            <div style="display:flex;gap:24px;flex-wrap:wrap;">
+                <table style="flex:1;min-width:180px;">
+                    <tr><th style="width:70%">Severity</th><th style="width:30%;text-align:right">Count</th></tr>
+{sev_rows}
+                </table>
+                <table style="flex:1;min-width:180px;">
+                    <tr><th style="width:70%">Category</th><th style="width:30%;text-align:right">Count</th></tr>
+{cat_rows}
+                </table>
+                <table style="flex:1;min-width:180px;">
+                    <tr><th style="width:70%">Status</th><th style="width:30%;text-align:right">Count</th></tr>
+{status_rows}
+                </table>
+                <table style="flex:1;min-width:180px;">
+                    <tr><th style="width:70%">Detection Source</th><th style="width:30%;text-align:right">Count</th></tr>
+{detection_rows}
+                </table>
+            </div>
+"""
+
+            # Alert detail table — show all (capped at 50 for report size)
+            MAX_ALERT_ROWS = 50
+            shown_alerts = mde_alerts[:MAX_ALERT_ROWS]
+            overflow_note = f" (showing {MAX_ALERT_ROWS} of {len(mde_alerts)})" if len(mde_alerts) > MAX_ALERT_ROWS else ""
+
+            html += f"""            <h4>Alert Detail{overflow_note}</h4>
+            <table>
+                <tr>
+                    <th>Alert Name</th><th>Severity</th><th>Status</th>
+                    <th>Investigation</th><th>Category</th><th>Detection Source</th>
+                    <th>Device</th><th>First Activity</th><th>Last Activity</th>
+                </tr>
+"""
+            for e in shown_alerts:
+                d = e.event_data or {}
+                sev = d.get('severity', 'Unknown')
+                sev_color = {'High': 'status-bad', 'Medium': 'status-warn', 'Low': 'status-neutral', 'Informational': 'status-neutral'}.get(sev, '')
+                st = d.get('status', '')
+                st_color = 'status-good' if st == 'Resolved' else ('status-warn' if st in ('InProgress', 'New') else '')
+                inv = d.get('investigation_state', '')
+                inv_display = inv or '<span class="na">N/A</span>'
+                title = d.get('title', 'Unknown')
+                if len(title) > 80:
+                    title = title[:80] + "…"
+                first_time = (d.get('first_event_time') or '')[:19].replace('T', ' ')
+                last_time = (d.get('last_event_time') or '')[:19].replace('T', ' ')
+
+                # Show classification/determination inline if available
+                class_info = ""
+                if d.get('classification'):
+                    class_info = f" ({d['classification']}"
+                    if d.get('determination'):
+                        class_info += f" — {d['determination']}"
+                    class_info += ")"
+
+                html += (
+                    f'                <tr>'
+                    f'<td>{title}{class_info}</td>'
+                    f'<td><span class="{sev_color}">{sev}</span></td>'
+                    f'<td><span class="{st_color}">{st}</span></td>'
+                    f'<td>{inv_display}</td>'
+                    f'<td>{d.get("category", "")}</td>'
+                    f'<td>{d.get("detection_source", "")}</td>'
+                    f'<td>{d.get("computer_dns_name", "N/A")}</td>'
+                    f'<td>{first_time}</td>'
+                    f'<td>{last_time}</td>'
+                    f'</tr>\n'
+                )
+
+            html += "            </table>\n"
+
+        # ── Incidents Section ─────────────────────────────────────────────
+        if mde_incidents:
+            inc_by_severity: Dict[str, int] = {}
+            inc_by_status: Dict[str, int] = {}
+            for e in mde_incidents:
+                sev = (e.event_data or {}).get('severity', 'Unknown')
+                st = (e.event_data or {}).get('status', 'Unknown')
+                inc_by_severity[sev] = inc_by_severity.get(sev, 0) + 1
+                inc_by_status[st] = inc_by_status.get(st, 0) + 1
+
+            inc_sev_rows = ""
+            for sev in ['High', 'Medium', 'Low', 'Informational']:
+                if sev in inc_by_severity:
+                    color = {'High': 'status-bad', 'Medium': 'status-warn', 'Low': 'status-neutral', 'Informational': 'status-neutral'}.get(sev, '')
+                    inc_sev_rows += f'                    <tr><td><span class="{color}">{sev}</span></td><td style="text-align:right">{inc_by_severity[sev]}</td></tr>\n'
+
+            inc_status_rows = "".join(
+                f'                    <tr><td>{st}</td><td style="text-align:right">{count}</td></tr>\n'
+                for st, count in sorted(inc_by_status.items(), key=lambda kv: -kv[1])
+            )
+
+            html += f"""            <h3>Incidents ({len(mde_incidents)})</h3>
+            <div style="display:flex;gap:24px;flex-wrap:wrap;">
+                <table style="flex:1;min-width:200px;">
+                    <tr><th style="width:70%">Severity</th><th style="width:30%;text-align:right">Count</th></tr>
+{inc_sev_rows}
+                </table>
+                <table style="flex:1;min-width:200px;">
+                    <tr><th style="width:70%">Status</th><th style="width:30%;text-align:right">Count</th></tr>
+{inc_status_rows}
+                </table>
+            </div>
+"""
+
+            MAX_INCIDENT_ROWS = 50
+            shown_incidents = mde_incidents[:MAX_INCIDENT_ROWS]
+            overflow_note = f" (showing {MAX_INCIDENT_ROWS} of {len(mde_incidents)})" if len(mde_incidents) > MAX_INCIDENT_ROWS else ""
+
+            html += f"""            <h4>Incident Detail{overflow_note}</h4>
+            <table>
+                <tr>
+                    <th>Incident Name</th><th>Severity</th><th>Status</th>
+                    <th>Categories</th><th>Alerts</th><th>Detection Sources</th>
+                    <th>Impacted Devices</th><th>Created</th><th>Last Updated</th>
+                </tr>
+"""
+            for e in shown_incidents:
+                d = e.event_data or {}
+                sev = d.get('severity', 'Unknown')
+                sev_color = {'High': 'status-bad', 'Medium': 'status-warn', 'Low': 'status-neutral', 'Informational': 'status-neutral'}.get(sev, '')
+                st = d.get('status', '')
+                st_color = 'status-good' if st == 'Resolved' else ('status-warn' if st == 'Active' else '')
+
+                inc_name = d.get('incident_name', 'Unknown')
+                if len(inc_name) > 80:
+                    inc_name = inc_name[:80] + "…"
+
+                categories = ", ".join(d.get('categories', [])) or '<span class="na">N/A</span>'
+                det_sources = ", ".join(d.get('detection_sources', [])) or '<span class="na">N/A</span>'
+                devices = ", ".join(d.get('impacted_devices', [])) or '<span class="na">N/A</span>'
+
+                alert_count = d.get('alert_count', 0)
+                active_count = d.get('active_alert_count', 0)
+                alert_display = f"{active_count} active / {alert_count} total"
+
+                # Show classification/determination if available
+                class_info = ""
+                if d.get('classification'):
+                    class_info = f" ({d['classification']}"
+                    if d.get('determination'):
+                        class_info += f" — {d['determination']}"
+                    class_info += ")"
+
+                created = (d.get('created_time') or '')[:19].replace('T', ' ')
+                updated = (d.get('last_update_time') or '')[:19].replace('T', ' ')
+
+                html += (
+                    f'                <tr>'
+                    f'<td>{inc_name}{class_info}</td>'
+                    f'<td><span class="{sev_color}">{sev}</span></td>'
+                    f'<td><span class="{st_color}">{st}</span></td>'
+                    f'<td>{categories}</td>'
+                    f'<td>{alert_display}</td>'
+                    f'<td>{det_sources}</td>'
+                    f'<td>{devices}</td>'
+                    f'<td>{created}</td>'
+                    f'<td>{updated}</td>'
+                    f'</tr>\n'
+                )
+
+            html += "            </table>\n"
+
+        html += "        </div>\n"
+        return html
+
+    def _generate_mde_vulnerabilities_html(self, artifacts: Any, present_evidence: List[str]) -> str:
+        """Dedicated MDE TVM vulnerability section — shows a representative
+        sample of CVEs across all severity levels tracked by MDE's TVM module.
+
+        This is EVIDENCE that the organization has an active vulnerability
+        management program (RA.L2-3.11.2), not a remediation plan. The table
+        shows what MDE is tracking — the assessor sees that continuous
+        vulnerability scanning is operational and results are actionable.
+        """
+        tvm_events = [e for e in artifacts.security_events
+                      if e.source == 'MDE Threat & Vulnerability Management']
+        if not tvm_events:
+            return ""
+
+        # Count by severity for the header summary
+        sev_counts: dict = {}
+        for e in tvm_events:
+            s = e.event_data.get('severity', 'Unknown')
+            sev_counts[s] = sev_counts.get(s, 0) + 1
+        total_exposed = max(
+            (e.event_data.get('exposed_machines', 0) for e in tvm_events), default=0
+        )
+        has_exploits = any(e.event_data.get('public_exploit') for e in tvm_events)
+
+        exploit_note = (' <span class="status-bad">Public exploits exist for some findings.</span>'
+                        if has_exploits else '')
+
+        # Build a severity breakdown string, e.g. "5 Critical, 5 High, 5 Medium, 3 Low"
+        sev_order = ['Critical', 'High', 'Medium', 'Low']
+        sev_parts = [f"{sev_counts[s]} {s}" for s in sev_order if sev_counts.get(s)]
+        sev_summary = ", ".join(sev_parts) if sev_parts else "0 findings"
+
+        html = f"""
+        <div class="section" id="sec-mde-vulnerabilities">
+            <h2>Vulnerability Management (MDE TVM)</h2>
+
+            <p>Microsoft Defender for Endpoint Threat &amp; Vulnerability Management
+            continuously scans onboarded devices for known software vulnerabilities.
+            The {len(tvm_events)} finding(s) below are a representative sample across
+            severity levels currently tracked in this environment
+            ({sev_summary}).{exploit_note}</p>
+
+            <p class="evidence-note"><strong>CMMC Evidence:</strong> This section demonstrates an
+            active, continuous vulnerability scanning program (RA.L2-3.11.2) and supports
+            flaw identification (SI.L1-3.14.1). Vulnerability remediation tracking
+            is a separate process.</p>
+
+            <table>
+                <tr>
+                    <th>CVE ID</th>
+                    <th>Severity</th>
+                    <th>CVSS v3</th>
+                    <th>Affected Software</th>
+                    <th>Affected Devices</th>
+                    <th>Public Exploit</th>
+                    <th>Status</th>
+                    <th>First Detected</th>
+                    <th>Updated On</th>
+                </tr>
+"""
+        for e in tvm_events:
+            d = e.event_data
+            sev = d.get('severity', 'Unknown')
+            sev_class = ('status-bad' if sev == 'Critical'
+                         else 'status-warn' if sev == 'High'
+                         else 'status-info' if sev == 'Medium'
+                         else '')
+            cvss = d.get('cvss_v3')
+            cvss_str = f"{cvss:.1f}" if cvss else "—"
+            exposed = d.get('exposed_machines', 0)
+            pub_exploit = d.get('public_exploit', False)
+            exploit_str = '<span class="status-bad">Yes</span>' if pub_exploit else 'No'
+            status_raw = d.get('status', '')
+            # Make the status human-readable
+            status_map = {
+                'RemediationRequired': 'Remediation Required',
+                'NoActionRequired': 'No Action Required',
+                'UnderException': 'Under Exception',
+                'PartialException': 'Partial Exception',
+            }
+            status_display = status_map.get(status_raw, status_raw or '—')
+
+            # Affected software — truncate long lists for readability
+            affected_sw = d.get('affected_software', '') or '—'
+            if len(affected_sw) > 60:
+                # Show first product + count of others
+                parts = [p.strip() for p in affected_sw.split(',')]
+                if len(parts) > 1:
+                    affected_sw = f"{parts[0]} (+{len(parts) - 1} more)"
+
+            first_detected = d.get('first_detected', '') or d.get('published_on', '') or '—'
+            if first_detected and first_detected != '—' and 'T' in first_detected:
+                first_detected = first_detected.split('T')[0]
+
+            updated_on = d.get('updated_on', '') or '—'
+            if updated_on and updated_on != '—' and 'T' in updated_on:
+                updated_on = updated_on.split('T')[0]
+
+            html += (
+                f'                <tr>'
+                f'<td><strong>{d.get("cve_id", "—")}</strong></td>'
+                f'<td><span class="{sev_class}">{sev}</span></td>'
+                f'<td>{cvss_str}</td>'
+                f'<td>{affected_sw}</td>'
+                f'<td>{exposed}</td>'
+                f'<td>{exploit_str}</td>'
+                f'<td>{status_display}</td>'
+                f'<td>{first_detected}</td>'
+                f'<td>{updated_on}</td>'
+                f'</tr>\n'
+            )
+
+        html += """            </table>
+        </div>
+"""
+        return html
+
     def _generate_security_events_html(self, artifacts: Any, present_evidence: List[str]) -> str:
-        """Security events were being collected and scored but never
-        actually shown anywhere in the report — same blind spot the AD
-        tables had before. Can't dump potentially thousands of raw events
-        into one HTML file, so this shows EVERY Critical/Error event (the
-        actual audit-relevant ones) up to a sane cap, plus a small sample of
-        Information-level events for context — with an explicit disclosure
-        of exactly how much is shown out of the real total, so this never
-        reads as a complete dump when it isn't.
+        """Security events section showing a summary by level/source plus
+        a small evidence sample from each severity group (Critical/Error,
+        Warning, Alert, Information) — capped at 5 per group so the report
+        stays concise while still proving that every tier was collected.
         """
         if 'audit_log_collection' not in present_evidence:
             return ""
 
-        events = artifacts.security_events
+        # Exclude MDE alerts/incidents — they have their own dedicated
+        # section (sec-mde-alerts) with richer, structured display.
+        events = [e for e in artifacts.security_events if e.source not in _MDE_EVENT_SOURCES]
         if not events:
             return ""
 
-        MAX_SEVERE_ROWS = 200
-        SAMPLE_INFO_ROWS = 10
+        SAMPLE_PER_GROUP = 5
 
-        severe = [e for e in events if e.level in ('Critical', 'Error')]
-        informational = [e for e in events if e.level not in ('Critical', 'Error')]
-        shown_severe = severe[:MAX_SEVERE_ROWS]
-        shown_info = informational[:SAMPLE_INFO_ROWS]
+        # Bucket events by severity group
+        severity_groups = {
+            'Critical / Error': [],
+            'Warning': [],
+            'Alert': [],
+            'Information': [],
+        }
+        for e in events:
+            if e.level in ('Critical', 'Error'):
+                severity_groups['Critical / Error'].append(e)
+            elif e.level == 'Warning':
+                severity_groups['Warning'].append(e)
+            elif e.level == 'Alert':
+                severity_groups['Alert'].append(e)
+            else:
+                severity_groups['Information'].append(e)
 
         by_level: Dict[str, int] = {}
         by_source: Dict[str, int] = {}
@@ -1748,16 +2263,16 @@ class MSPReportExporter(ExporterBase):
             by_source[e.source] = by_source.get(e.source, 0) + 1
 
         summary_rows = "".join(
-            f"                <tr><td>{level}</td><td>{count}</td></tr>\n"
+            f"                    <tr><td>{level}</td><td style=\"text-align:right\">{count}</td></tr>\n"
             for level, count in sorted(by_level.items(), key=lambda kv: -kv[1])
         )
         source_rows = "".join(
-            f"                <tr><td>{source}</td><td>{count}</td></tr>\n"
+            f"                    <tr><td>{source}</td><td style=\"text-align:right\">{count}</td></tr>\n"
             for source, count in sorted(by_source.items(), key=lambda kv: -kv[1])
         )
 
         def event_row(e) -> str:
-            level_color = {'Critical': 'status-bad', 'Error': 'status-bad', 'Warning': 'status-warn'}.get(e.level, 'status-neutral')
+            level_color = {'Critical': 'status-bad', 'Error': 'status-bad', 'Warning': 'status-warn', 'Alert': 'status-warn'}.get(e.level, 'status-neutral')
             msg = (e.message or '').replace('\r\n', ' ').replace('\n', ' ')
             if len(msg) > 150:
                 msg = msg[:150] + "…"
@@ -1767,45 +2282,86 @@ class MSPReportExporter(ExporterBase):
                 f"<td>{e.user or '<span class=\"na\">N/A</span>'}</td><td>{msg}</td></tr>\n"
             )
 
-        disclosure_bits = []
-        if len(severe) > MAX_SEVERE_ROWS:
-            disclosure_bits.append(f"{MAX_SEVERE_ROWS} of {len(severe)} Critical/Error events shown")
-        else:
-            disclosure_bits.append(f"all {len(severe)} Critical/Error event(s) shown")
-        disclosure_bits.append(f"{len(shown_info)} of {len(informational)} Information-level event(s) shown as a sample")
+        # Build disclosure text
+        disclosure_parts = []
+        for group_name, group_events in severity_groups.items():
+            if not group_events:
+                continue
+            shown = min(len(group_events), SAMPLE_PER_GROUP)
+            disclosure_parts.append(f"{shown} of {len(group_events)} {group_name}")
+        disclosure = "; ".join(disclosure_parts) + " event(s) shown as evidence samples"
 
         badge = self._satisfies_badge_html(['audit_log_collection', 'audit_user_traceability', 'security_alerts', 'device_sanitization_events'], present_evidence)
         html = f"""        <div class="section" id="sec-security-events">
             <h2>Security Events</h2>
             {badge}
-            <p>{len(events)} total event(s) collected. {'; '.join(disclosure_bits)}.</p>
-            <table>
-                <tr><th>Level</th><th>Count</th></tr>
+            <p>{len(events)} total event(s) collected. {disclosure}.</p>
+            <div style="display:flex;gap:24px;flex-wrap:wrap;">
+                <table style="flex:1;min-width:200px;">
+                    <tr><th style="width:70%">Level</th><th style="width:30%;text-align:right">Count</th></tr>
 {summary_rows}
-            </table>
-            <table>
-                <tr><th>Source</th><th>Count</th></tr>
+                </table>
+                <table style="flex:1;min-width:200px;">
+                    <tr><th style="width:70%">Source</th><th style="width:30%;text-align:right">Count</th></tr>
 {source_rows}
-            </table>
+                </table>
+            </div>
 """
-        if shown_severe:
-            html += """            <h3>Critical / Error Events</h3>
+        # Render a sample table for each severity group that has events.
+        # Samples are distributed across sources (round-robin) so every
+        # log source gets representation — e.g. if Information events come
+        # from both Entra Sign-In Logs and Entra Directory Audit Logs, the
+        # sample table shows both, not just the 5 most recent from one.
+        for group_name, group_events in severity_groups.items():
+            if not group_events:
+                continue
+            shown = self._diverse_sample(group_events, SAMPLE_PER_GROUP)
+            count_note = f" ({len(shown)} of {len(group_events)})" if len(group_events) > SAMPLE_PER_GROUP else f" ({len(group_events)})"
+            html += f"""            <h3>{group_name} Events{count_note}</h3>
             <table>
                 <tr><th>Timestamp</th><th>Source</th><th>Level</th><th>User</th><th>Message</th></tr>
 """
-            html += "".join(event_row(e) for e in shown_severe)
-            html += "            </table>\n"
-
-        if shown_info:
-            html += """            <h3>Sample Information-Level Events</h3>
-            <table>
-                <tr><th>Timestamp</th><th>Source</th><th>Level</th><th>User</th><th>Message</th></tr>
-"""
-            html += "".join(event_row(e) for e in shown_info)
+            html += "".join(event_row(e) for e in shown)
             html += "            </table>\n"
 
         html += "        </div>\n"
         return html
+
+    @staticmethod
+    def _diverse_sample(events: list, n: int) -> list:
+        """Pick up to *n* events distributed across sources (round-robin).
+
+        Guarantees every distinct ``source`` value present in *events* gets
+        at least one representative (when n >= number of sources), so the
+        evidence table proves collection breadth — not just depth from the
+        single most-active source. Within each source, the most recent
+        events are chosen (events are assumed sorted newest-first).
+        """
+        if len(events) <= n:
+            return events
+
+        by_source: dict[str, list] = {}
+        for e in events:
+            by_source.setdefault(e.source, []).append(e)
+
+        selected: list = []
+        # Round-robin: one event per source per pass until we hit n
+        iterators = {src: iter(evts) for src, evts in by_source.items()}
+        while len(selected) < n and iterators:
+            exhausted: list[str] = []
+            for src in list(iterators):
+                if len(selected) >= n:
+                    break
+                try:
+                    selected.append(next(iterators[src]))
+                except StopIteration:
+                    exhausted.append(src)
+            for src in exhausted:
+                del iterators[src]
+
+        # Sort the final sample by timestamp descending for display
+        selected.sort(key=lambda e: e.timestamp or '', reverse=True)
+        return selected
 
     @staticmethod
     def _intune_signal(ep: Any) -> Dict[str, Any]:
@@ -1837,6 +2393,111 @@ class MSPReportExporter(ExporterBase):
         """
         profiles = (ep.metadata or {}).get('firewall_profiles') or []
         return [p.get('Name', 'Unknown') for p in profiles if not p.get('Enabled')]
+
+    @staticmethod
+    def _mde_onboarding_cell(ep: Any) -> str:
+        """Render this endpoint's Microsoft Defender for Endpoint (MDE)
+        onboarding status — sourced from DefenderDeviceCollector's real
+        Machine.onboardingStatus field (orchestrator._apply_mde_atp_data),
+        joined by Azure AD device id, not the unconfirmed export-report
+        columns intune_device_collector.py's own mde_agent_* fields come
+        from.
+
+        Checked in two places, same reasoning as the firewall/software
+        cells elsewhere in this file: a standalone Intune device carries
+        mde_atp_onboarding_status directly in its own metadata, but a
+        hybrid device (on-prem + Intune, matched by hostname in
+        orchestrator._merge_endpoints) has its Intune-sourced fields
+        folded into metadata['intune'] instead, since the on-prem record
+        is what survives the merge. Checking only the top level would
+        silently show "N/A" for every hybrid device even when MDE data
+        was actually collected for it.
+
+        A genuinely on-prem-only device with no matching cloud/Intune
+        record at all (never appears in DefenderDeviceCollector's results,
+        since that's an Intune-device-id join) correctly shows "N/A" here
+        — not a bug, there's no MDE relationship to report for a machine
+        Intune has never heard of.
+        """
+        meta = ep.metadata or {}
+        status = meta.get('mde_atp_onboarding_status')
+        if status is None:
+            intune_meta = meta.get('intune')
+            if isinstance(intune_meta, dict):
+                status = intune_meta.get('mde_atp_onboarding_status')
+
+        if status and status.lower() in ('onboarded', 'sufficient'):
+            return '<span class="status-good">Onboarded</span>'
+        if status:
+            return f'<span class="status-bad">{status}</span>'
+        return '<span class="na">N/A</span>'
+
+    @staticmethod
+    def _mde_sensor_health_cell(ep: Any) -> str:
+        """Render the MDE sensor health status (Active, Inactive, etc.)
+        from the mde_atp_health_status metadata field populated by
+        DefenderDeviceCollector → orchestrator._apply_mde_atp_data.
+        Same hybrid-device check pattern as _mde_onboarding_cell."""
+        meta = ep.metadata or {}
+        status = meta.get('mde_atp_health_status')
+        if status is None:
+            intune_meta = meta.get('intune')
+            if isinstance(intune_meta, dict):
+                status = intune_meta.get('mde_atp_health_status')
+
+        if not status:
+            return '<span class="na">N/A</span>'
+        if status.lower() == 'active':
+            return '<span class="status-good">Active</span>'
+        if status.lower() == 'inactive':
+            return '<span class="status-bad">Inactive</span>'
+        return f'<span class="status-warn">{status}</span>'
+
+    @staticmethod
+    def _friendly_os_version(raw_version: str) -> str:
+        """Convert a raw OS version string like 'Windows 10.0.26100.8737'
+        into a friendlier display like 'Windows 11 24H2 (26100.8737)'.
+
+        Windows build-number-to-feature-update mapping (from Microsoft's
+        official release information pages). The major build number (the
+        third segment of the version) determines the feature update, and
+        whether it's Windows 10 or 11.
+        """
+        # Windows 11 builds
+        _WIN11_BUILDS = {
+            '22000': '21H2', '22621': '22H2', '22631': '23H2',
+            '26100': '24H2', '26200': '25H2',
+        }
+        # Windows 10 builds
+        _WIN10_BUILDS = {
+            '19041': '2004', '19042': '20H2', '19043': '21H1',
+            '19044': '21H2', '19045': '22H2',
+        }
+
+        if not raw_version:
+            return raw_version or "Unknown"
+
+        # Try to extract build segments from patterns like:
+        #   "Windows 10.0.26100.8737"  or  "10.0.26100.8737"
+        import re
+        m = re.search(r'(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?', raw_version)
+        if not m:
+            return raw_version
+
+        major, minor, build, patch = m.group(1), m.group(2), m.group(3), m.group(4) or ''
+        build_patch = f"{build}.{patch}" if patch else build
+
+        feature = _WIN11_BUILDS.get(build)
+        if feature:
+            return f"Windows 11 {feature} ({build_patch})"
+
+        feature = _WIN10_BUILDS.get(build)
+        if feature:
+            return f"Windows 10 {feature} ({build_patch})"
+
+        # Unknown build — return original but try to clean up "Windows 10.0.x"
+        # into at least "Windows (10.0.x)"
+        return raw_version
 
     @staticmethod
     def _software_list(ep: Any) -> List[Dict[str, Any]]:

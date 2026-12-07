@@ -15,28 +15,36 @@ the current scorer, MSP report, and coverage logic work unchanged:
     Antivirus, Firewall, Disk Encryption, Account Protection, and Attack
     Surface Reduction profiles)
 
-HONEST CONFIDENCE NOTE on Endpoint Security policies: this is a new,
-genuinely unverified addition. deviceManagement/configurationPolicies (the
-"Settings Catalog" collection Endpoint Security policies are built on) is a
-real, documented Graph resource, but the exact shape of its per-device
-deployment status is not confirmed — this collector calls
-.../deviceStatuses (a per-device list, aggregated client-side into
-success/failed counts here), not .../deviceStatusOverview (the aggregate
-object the deviceConfigurations profiles above use). If deviceStatuses
-404s, deviceStatusOverview is the fallback hypothesis to try next — the
-response body is logged either way so that's a real decision, not a guess,
-if it comes to that. templateReference.templateFamily (and, as a fallback,
-templateDisplayName) are used to identify which Endpoint Security category
-a policy belongs to; the exact enum member names for templateFamily are
-recalled with moderate confidence, same caveat class as every other new
-enum introduced this session.
+CONFIRMED FIX (verified against real Tenguard tenant 2026-08-17):
+  1. deviceManagement/configurationPolicies is a beta-only Graph resource.
+     Calling it under /v1.0 produces "Resource not found for the segment
+     'configurationPolicies'". Fixed by routing through
+     ``self._beta_graph = graph.with_api_version("beta")``.
+  2. Per-device deployment status (.../deviceStatuses) does NOT exist on
+     this resource — confirmed both via Microsoft's official API reference
+     (only two relationships: settings, assignments) and against a real
+     tenant ("Resource not found for the segment 'deviceStatuses'" on
+     every policy). The ``_fetch_endpoint_security_device_statuses`` method
+     has been removed entirely.
+  3. Instead, the policy's own ``isAssigned`` boolean (present on the list
+     response, no extra API call needed) is used as the status indicator:
+     assigned = Enabled, not assigned = Disabled, absent = Unknown.
+  4. templateReference.templateFamily correctly identifies Endpoint Security
+     categories (endpointSecurityAntivirus, endpointSecurityFirewall,
+     endpointSecurityEndpointDetectionAndResponse, etc.) — confirmed
+     working against a real tenant with 6 recognized policies and 2
+     non-Endpoint-Security ones correctly skipped (templateFamily=none).
 
 Honest scope, matching the pattern set by every other collector in this
-project: this reports whether a Conditional Access policy is actually
-enforced (state == 'enabled'), not whether its underlying conditions and
-grant controls are well-designed — a CA policy that's "enabled" but only
-targets a single test user and requires nothing meaningful still counts as
-"Enabled" here. Likewise for Intune configuration profiles, this reports
+project: Conditional Access policies are scored pass/fail strictly on their
+enforcement state (state == 'enabled'), BUT the full policy detail —
+conditions (who/what/where), grant controls (MFA, compliant device, etc.),
+and session controls — is now parsed and displayed in the report so an
+assessor can see what each policy actually does, not just that it's
+"Enabled". The scoring doesn't judge whether the controls are well-designed
+(an enabled policy targeting a single test user still scores "Enabled"),
+but the description now makes that visible rather than hiding it.
+Likewise for Intune configuration profiles, this reports
 per-profile deployment success/failure counts, not the content of each
 platform-specific setting inside the profile (that schema varies enormously
 by @odata.type and platform, and parsing every individual setting is a much
@@ -112,38 +120,79 @@ class CloudPolicyCollector(CollectorBase):
 
     def __init__(self, graph: GraphClient):
         self.graph = graph
+        # deviceManagement/configurationPolicies (Settings Catalog / Endpoint
+        # Security policies) is a beta-only Graph resource — confirmed against
+        # Microsoft's own Graph API reference (the v1.0 docs for this resource
+        # don't exist; the resource and its list operation are documented only
+        # under /beta). Calling it under /v1.0 is exactly the "Resource not
+        # found for the segment" class of error this project's GraphClient
+        # already has a named escape hatch for (see with_api_version's
+        # docstring) — same pattern already used by the Intune device
+        # collector for its own beta-only calls.
+        self._beta_graph = graph.with_api_version("beta")
 
     def collect(self) -> List[Policy]:
+        # Every sub-collection below can involve an unbounded number of
+        # sequential Graph calls (one per policy for per-device deployment
+        # status), and each only logs a summary line once it FINISHES — so a
+        # slow or large tenant previously looked identical to a genuine hang,
+        # with no way to tell which of the five sub-collections was actually
+        # running. A "Collecting X..." line before each one fixes that: the
+        # last printed line always tells you where execution currently is.
         policies: List[Policy] = []
+        logger.info("  Collecting Conditional Access policies...")
         try:
             policies += self._collect_conditional_access()
         except Exception as e:
             logger.error("Conditional Access policy collection failed: %s", e)
+        logger.info("  Collecting Intune configuration profiles...")
         try:
             policies += self._collect_intune_config_profiles()
         except Exception as e:
             logger.error("Intune configuration profile collection failed: %s", e)
+        logger.info("  Collecting Intune compliance policies...")
         try:
             policies += self._collect_compliance_policies()
         except Exception as e:
             logger.error("Intune compliance policy collection failed: %s", e)
+        logger.info("  Collecting Intune app protection policies...")
         try:
             policies += self._collect_app_protection_policies()
         except Exception as e:
             logger.error("Intune app protection policy collection failed: %s", e)
+        logger.info("  Collecting Intune Endpoint Security policies...")
         try:
             policies += self._collect_endpoint_security_policies()
         except Exception as e:
             logger.error("Intune endpoint security policy collection failed: %s", e)
+        logger.info("  Collecting Intune Settings Catalog policies...")
+        try:
+            policies += self._collect_settings_catalog_policies()
+        except Exception as e:
+            logger.error("Intune Settings Catalog policy collection failed: %s", e)
         logger.info("Cloud policy collection complete: %d record(s)", len(policies))
         return policies
 
     # -- Conditional Access -------------------------------------------------
 
+    # Human-readable labels for grantControls.builtInControls values.
+    _GRANT_CONTROL_LABELS = {
+        'mfa': 'MFA',
+        'compliantDevice': 'Compliant Device',
+        'domainJoinedDevice': 'Hybrid Azure AD Join',
+        'approvedApplication': 'Approved App',
+        'compliantApplication': 'App Protection Policy',
+        'passwordChange': 'Password Change',
+        'block': 'Block Access',
+    }
+
     def _collect_conditional_access(self) -> List[Policy]:
         out: List[Policy] = []
-        params = {"$select": "id,displayName,state,createdDateTime,modifiedDateTime"}
-        for p in self.graph.get_all("identity/conditionalAccess/policies", params=params):
+        # No $select — fetch the full CA policy object so we can parse
+        # conditions, grantControls, and sessionControls into a meaningful
+        # summary for assessors. Zero additional API calls vs the old
+        # narrow fetch; the endpoint returns everything in one shot.
+        for p in self.graph.get_all("identity/conditionalAccess/policies"):
             # Graph's real state values: 'enabled', 'disabled',
             # 'enabledForReportingButNotEnforced'. Mapped to the same
             # Enabled/Disabled vocabulary the rest of the report uses, with
@@ -152,17 +201,145 @@ class CloudPolicyCollector(CollectorBase):
             # risk than a plainly disabled policy.
             state = p.get("state") or "unknown"
             status = "Enabled" if state == "enabled" else "Disabled"
+            summary = self._summarize_ca_policy(p)
             out.append(Policy(
                 policy_name=p.get("displayName") or p.get("id") or "Unnamed CA Policy",
                 policy_type="Conditional Access",
                 status=status,
-                target="Tenant",
-                value=state,
-                description="Entra Conditional Access policy enforcement state",
+                target=summary.get("target", "Tenant"),
+                value=summary.get("value", state),
+                description=summary.get("description", "Entra Conditional Access policy"),
                 last_applied=p.get("modifiedDateTime") or p.get("createdDateTime"),
             ))
         logger.info("  Conditional Access policies: %d", len(out))
         return out
+
+    @classmethod
+    def _summarize_ca_policy(cls, p: dict) -> dict:
+        """Parse a full CA policy object into a human-readable summary.
+
+        Returns a dict with 'target', 'value', and 'description' keys
+        suitable for the Policy record. Defensive throughout — every field
+        might be absent or shaped differently than expected, so .get()
+        chains and fallbacks everywhere.
+        """
+        conditions = p.get("conditions") or {}
+        grant = p.get("grantControls") or {}
+        session = p.get("sessionControls") or {}
+
+        # -- Who does it target? --
+        users_cond = conditions.get("users") or {}
+        target_parts: list[str] = []
+        inc_users = users_cond.get("includeUsers") or []
+        inc_groups = users_cond.get("includeGroups") or []
+        inc_roles = users_cond.get("includeRoles") or []
+        exc_users = users_cond.get("excludeUsers") or []
+        exc_groups = users_cond.get("excludeGroups") or []
+
+        if "All" in inc_users:
+            target_parts.append("All Users")
+        elif "GuestsOrExternalUsers" in inc_users:
+            target_parts.append("Guests/External Users")
+        else:
+            if inc_users:
+                target_parts.append(f"{len(inc_users)} user(s)")
+            if inc_groups:
+                target_parts.append(f"{len(inc_groups)} group(s)")
+        if inc_roles:
+            target_parts.append(f"{len(inc_roles)} role(s)")
+
+        exclusion_count = len(exc_users) + len(exc_groups)
+        if exclusion_count:
+            target_parts.append(f"{exclusion_count} exclusion(s)")
+
+        target_str = ", ".join(target_parts) if target_parts else "Tenant"
+
+        # -- Which apps? --
+        apps_cond = conditions.get("applications") or {}
+        inc_apps = apps_cond.get("includeApplications") or []
+        if "All" in inc_apps:
+            apps_str = "All Cloud Apps"
+        elif "Office365" in inc_apps:
+            apps_str = "Office 365"
+        elif inc_apps:
+            apps_str = f"{len(inc_apps)} app(s)"
+        else:
+            apps_str = ""
+
+        # -- What does it require? --
+        built_in = grant.get("builtInControls") or []
+        operator = grant.get("operator") or "OR"
+        control_labels = [cls._GRANT_CONTROL_LABELS.get(c, c) for c in built_in]
+
+        # -- Session controls --
+        session_parts: list[str] = []
+        sign_in_freq = session.get("signInFrequency") or {}
+        if sign_in_freq.get("isEnabled"):
+            freq_val = sign_in_freq.get("value", "")
+            freq_type = sign_in_freq.get("type", "")
+            if freq_val and freq_type:
+                session_parts.append(f"sign-in every {freq_val} {freq_type}")
+        persist = session.get("persistentBrowser") or {}
+        if persist.get("isEnabled"):
+            mode = persist.get("mode", "")
+            if mode:
+                session_parts.append(f"persistent browser: {mode}")
+
+        # -- Platforms --
+        platforms_cond = conditions.get("platforms") or {}
+        inc_platforms = platforms_cond.get("includePlatforms") or []
+        if inc_platforms and "all" not in [s.lower() for s in inc_platforms]:
+            platform_str = ", ".join(inc_platforms)
+        else:
+            platform_str = ""
+
+        # -- Client app types --
+        client_types = conditions.get("clientAppTypes") or []
+
+        # -- Risk levels --
+        sign_in_risk = conditions.get("signInRiskLevels") or []
+        user_risk = conditions.get("userRiskLevels") or []
+
+        # -- Build the compact value line --
+        value_parts: list[str] = []
+        if control_labels:
+            joiner = f" {operator} " if len(control_labels) > 1 else ""
+            value_parts.append("Requires: " + joiner.join(control_labels))
+        value_parts.append(f"Targets: {target_str}")
+        if apps_str:
+            value_parts.append(f"Apps: {apps_str}")
+        value_line = " | ".join(value_parts) if value_parts else p.get("state", "unknown")
+
+        # -- Build the longer description --
+        desc_parts: list[str] = []
+        state_label = p.get("state", "unknown")
+        desc_parts.append(f"Enforcement: {state_label}.")
+
+        if control_labels:
+            joiner = f" {operator} "
+            desc_parts.append(f"Grant controls: {joiner.join(control_labels)}.")
+        else:
+            desc_parts.append("No grant controls configured (allow by default).")
+
+        desc_parts.append(f"Targets {target_str}.")
+        if apps_str:
+            desc_parts.append(f"Applies to {apps_str}.")
+        if platform_str:
+            desc_parts.append(f"Platforms: {platform_str}.")
+        if client_types:
+            desc_parts.append(f"Client types: {', '.join(client_types)}.")
+        if sign_in_risk:
+            desc_parts.append(f"Sign-in risk levels: {', '.join(sign_in_risk)}.")
+        if user_risk:
+            desc_parts.append(f"User risk levels: {', '.join(user_risk)}.")
+        if session_parts:
+            desc_parts.append(f"Session: {'; '.join(session_parts)}.")
+
+        return {
+            "target": target_str,
+            "value": value_line,
+            "description": " ".join(desc_parts),
+        }
 
     # -- Intune configuration profiles ---------------------------------------
 
@@ -630,19 +807,27 @@ class CloudPolicyCollector(CollectorBase):
         field read via .get() so an absent/renamed field degrades to "not
         present" rather than crashing.
 
-        HONEST CONFIDENCE NOTE: this whole method is unverified against a
-        live tenant as of this writing. If deviceManagement/
-        configurationPolicies itself 404s or 400s, the response body is
-        logged below — check that before assuming the endpoint path is
-        wrong versus a permission gap (DeviceManagementConfiguration.Read.All
-        is already required elsewhere in this file and is expected, not
-        confirmed, to cover this collection too).
+        CONFIRMED against a real Tenguard tenant: the configurationPolicies
+        list call works under /beta (returns real policies with correct
+        templateReference data), and DeviceManagementConfiguration.Read.All
+        is sufficient permission. Per-device deployment status (the
+        .../deviceStatuses sub-resource this method originally tried) is
+        confirmed NOT to exist on this resource — Microsoft's own Graph
+        API reference lists only two relationships (settings, assignments),
+        and a real tenant confirms "Resource not found for the segment
+        'deviceStatuses'" on every policy. Since there is no documented
+        Graph API path to get per-device deployment status for
+        configurationPolicies, we use the policy's own isAssigned property
+        (a boolean already present on the list response) as the best
+        available indicator: assigned = actively targeting devices = Enabled;
+        not assigned = defined but not deployed = Disabled.
         """
         out: List[Policy] = []
         try:
-            for p in self.graph.get_all("deviceManagement/configurationPolicies"):
+            for p in self._beta_graph.get_all("deviceManagement/configurationPolicies"):
                 policy_id = p.get("id")
-                name = p.get("displayName") or policy_id or "Unnamed Endpoint Security Policy"
+                # Beta API uses "name" (not "displayName") for this resource.
+                name = p.get("name") or p.get("displayName") or policy_id or "Unnamed Endpoint Security Policy"
                 template_label = self._endpoint_security_template_label(p)
                 if template_label is None:
                     logger.info(
@@ -655,45 +840,38 @@ class CloudPolicyCollector(CollectorBase):
 
                 if not policy_id:
                     continue
-                try:
-                    success, failed = self._fetch_endpoint_security_device_statuses(policy_id)
-                except Exception as e:
-                    detail = getattr(getattr(e, "response", None), "text", None)
-                    if detail:
-                        logger.warning(
-                            "  Could not fetch device statuses for endpoint security "
-                            "policy '%s': %s | Response: %s", name, e, detail[:500],
-                        )
-                    else:
-                        logger.warning(
-                            "  Could not fetch device statuses for endpoint security "
-                            "policy '%s': %s", name, e,
-                        )
-                    out.append(Policy(
-                        policy_name=name,
-                        policy_type="Intune Endpoint Security",
-                        status="Unknown",
-                        target="Devices",
-                        value=None,
-                        description=f"Endpoint Security policy ({template_label}) — "
-                                     f"deployment status could not be retrieved",
-                        last_applied=p.get("lastModifiedDateTime"),
-                    ))
-                    continue
 
-                # Same "zero applicable devices isn't a pass" distinction as
-                # the configuration-profile collector above.
-                if success == 0 and failed == 0:
-                    status = "Not Applicable"
+                # isAssigned is documented as a property of this resource but
+                # may not be returned in the list response for all tenants.
+                # If it's absent, fall back to fetching the assignments
+                # relationship directly — an empty list means "not deployed".
+                is_assigned = p.get("isAssigned")
+                if is_assigned is None:
+                    try:
+                        assignments = list(self._beta_graph.get_all(
+                            f"deviceManagement/configurationPolicies/{policy_id}/assignments"
+                        ))
+                        is_assigned = len(assignments) > 0
+                    except Exception:
+                        pass  # leave as None → "Unknown"
+
+                if is_assigned is True:
+                    status = "Enabled"
+                    value = "Assigned to device/user groups"
+                elif is_assigned is False:
+                    status = "Disabled"
+                    value = "Not assigned — policy defined but not deployed"
                 else:
-                    status = "Enabled" if failed == 0 else "Disabled"
+                    status = "Unknown"
+                    value = "Assignment status not available"
+
                 out.append(Policy(
                     policy_name=name,
                     policy_type="Intune Endpoint Security",
                     status=status,
                     target="Devices",
-                    value=f"{success} succeeded / {failed} failed",
-                    description=f"Endpoint Security policy ({template_label}) deployment status",
+                    value=value,
+                    description=f"Endpoint Security policy ({template_label})",
                     last_applied=p.get("lastModifiedDateTime"),
                 ))
         except Exception as e:
@@ -707,42 +885,277 @@ class CloudPolicyCollector(CollectorBase):
         logger.info("  Intune endpoint security policies parsed: %d record(s)", len(out))
         return out
 
-    def _fetch_endpoint_security_device_statuses(self, policy_id: str) -> tuple:
-        """Return (success_count, failed_count) for one Endpoint Security
-        policy, aggregated client-side from its per-device status list.
+    # -- Settings Catalog policies (templateFamily=none) ----------------------
 
-        Calls .../deviceStatuses (a list of individual per-device status
-        records), NOT .../deviceStatusOverview (the pre-aggregated object
-        the classic deviceConfigurations profiles expose) — configurationPolicies
-        is not confirmed to have a deviceStatusOverview sub-resource at all,
-        while deviceStatuses is the documented shape for Settings-Catalog-based
-        policies. If this 404s, deviceStatusOverview is the fallback
-        hypothesis to try next (see module docstring).
+    # Maps the TAIL of a settingDefinitionId (lowercased, after the last
+    # recognized CSP-area prefix) to a (policy_name, value_type) pair.
+    # policy_name deliberately reuses the SAME names the on-prem Local
+    # Security Policy collector and the compliance-policy mapper already use
+    # — so the scorer's existing _policy_passes thresholds evaluate them
+    # without any new scoring logic.
+    #
+    # value_type controls how the raw Graph value is extracted:
+    #   'integer' → simpleSettingValue.value (int)
+    #   'choice'  → choiceSettingValue.value (string, typically ends with
+    #               _0 or _1 for boolean-style choices)
+    #
+    # The DeviceLock CSP contains TWO sets of similarly-named settings:
+    #   - Mobile-oriented: MinDevicePasswordLength, DevicePasswordHistory,
+    #     MaxDevicePasswordFailedAttempts, DevicePasswordEnabled, …
+    #   - Desktop-oriented: MinimumPasswordLength, PasswordHistorySize,
+    #     PasswordComplexity, ClearTextPassword, MaximumPasswordAge, …
+    #
+    # Windows 10/11 Settings Catalog profiles (the kind an MSP creates in
+    # the Intune admin center under "Settings catalog" for a CMMC password
+    # policy) use the DESKTOP names.  The mobile names are kept as fallbacks
+    # in case a profile happens to use them.
+    #
+    # The LocalPoliciesSecurityOptions CSP does NOT contain password-length,
+    # history, complexity, or lockout settings — those all live in DeviceLock.
+    # (LocalPoliciesSecurityOptions has InteractiveLogon_MachineInactivityLimit
+    # and Accounts_LimitLocalAccountUseOfBlankPasswordsToConsoleLogonOnly,
+    # which are different controls.)
+    #
+    # VERIFIED against Microsoft's published DeviceLock CSP reference:
+    # learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-devicelock
+    _SETTINGS_CATALOG_KNOWN_SETTINGS = {
+        # DeviceLock CSP — desktop-oriented (primary, used by Settings
+        # Catalog profiles on Windows 10/11):
+        'devicelock_minimumpasswordlength': ('MinimumPasswordLength', 'integer'),
+        'devicelock_passwordhistorysize': ('PasswordHistorySize', 'integer'),
+        'devicelock_passwordcomplexity': ('PasswordComplexity', 'integer'),
+        'devicelock_maxinactivitytimedevicelock': ('MaxInactivityTimeDeviceLock', 'integer'),
+        'devicelock_cleartextpassword': ('ClearTextPassword', 'choice'),
+        'devicelock_maximumpasswordage': ('MaximumPasswordAge', 'integer'),
+        'devicelock_minimumpasswordage': ('MinimumPasswordAge', 'integer'),
+        'devicelock_allowadministratorlockout': ('AllowAdministratorLockout', 'choice'),
+        # DeviceLock CSP — mobile-oriented equivalents (fallback — some
+        # profiles may use these older setting names):
+        'devicelock_mindevicepasswordlength': ('MinimumPasswordLength', 'integer'),
+        'devicelock_devicepasswordhistory': ('PasswordHistorySize', 'integer'),
+        'devicelock_maxdevicepasswordfailedattempts': ('LockoutBadCount', 'integer'),
+        'devicelock_devicepasswordenabled': ('DevicePasswordEnabled', 'choice'),
+        'devicelock_alphanumericdevicepasswordrequired': ('AlphanumericPasswordRequired', 'choice'),
+        # LocalPoliciesSecurityOptions CSP — inactivity lock (different
+        # control from DeviceLock/MaxInactivityTimeDeviceLock — this one
+        # is in seconds, the DeviceLock one is in minutes):
+        'localpoliciessecurityoptions_interactivelogon_machineinactivitylimit': ('InteractiveLogon_MachineInactivityLimit', 'integer'),
+    }
 
-        Per-record status values counted here (real Graph values, moderate
-        confidence): 'success' counts as success; 'error' and 'conflict'
-        count as failed (a conflicting policy assignment did not actually
-        apply, which is a real failure state, not a pass). Anything else
-        ('notApplicable', 'unknown', 'pending', or an unrecognized value) is
-        excluded from both counts entirely, matching this project's
-        never-guess-at-an-unconfirmed-label discipline elsewhere (see
-        ComplianceScorer._score_firewall's cloud_known dict) — logged once
-        if seen, rather than silently miscounted either way.
+    # CMMC control mappings for Settings Catalog settings — used by the
+    # report exporter's control-badge logic. Same format as the compliance
+    # policy mapper's implicit mappings.
+    _SETTINGS_CATALOG_CMMC_CONTROLS = {
+        'MinimumPasswordLength': 'IA.L2-3.5.7',
+        'PasswordHistorySize': 'IA.L2-3.5.8',
+        'PasswordComplexity': 'IA.L2-3.5.7',
+        'LockoutBadCount': 'AC.L2-3.1.8',
+        'MaxInactivityTimeDeviceLock': 'AC.L2-3.1.10',
+        'ClearTextPassword': 'IA.L2-3.5.7',
+        'MaximumPasswordAge': 'IA.L2-3.5.7',
+        'MinimumPasswordAge': 'IA.L2-3.5.8',
+        'AllowAdministratorLockout': 'AC.L2-3.1.8',
+        'DevicePasswordEnabled': 'IA.L2-3.5.7',
+        'AlphanumericPasswordRequired': 'IA.L2-3.5.7',
+        'InteractiveLogon_MachineInactivityLimit': 'AC.L2-3.1.10',
+    }
+
+    def _collect_settings_catalog_policies(self) -> List[Policy]:
+        """Parse Settings Catalog configuration profiles (templateFamily=none)
+        that the Endpoint Security collector deliberately skips. These are
+        the profiles created via the Intune admin center's "Settings catalog"
+        picker — they use the same configurationPolicies Graph resource as
+        Endpoint Security policies but with templateFamily=none instead of
+        an endpointSecurity* family value.
+
+        For each Settings Catalog policy, fetches the individual settings
+        via configurationPolicies/{id}/settings and maps recognized
+        settingDefinitionId values into Policy objects using the same
+        policy_name strings the scorer already knows (MinimumPasswordLength,
+        PasswordHistorySize, LockoutBadCount, etc.).
+
+        This is NOT a full Settings Catalog parser — it only extracts
+        settings with known, CMMC-relevant settingDefinitionIds. Unrecognized
+        settings are logged at DEBUG level for diagnostic visibility but
+        do not produce Policy records. This is the same "explicit about what
+        we know, honest about what we don't" discipline used throughout this
+        collector.
         """
-        success = 0
-        failed = 0
-        unrecognized = set()
-        for record in self.graph.get_all(f"deviceManagement/configurationPolicies/{policy_id}/deviceStatuses"):
-            status = record.get("status")
-            if status == "success":
-                success += 1
-            elif status in ("error", "conflict"):
-                failed += 1
-            elif status is not None:
-                unrecognized.add(status)
-        if unrecognized:
-            logger.warning(
-                "  Endpoint security policy %s: unrecognized device status value(s) %s "
-                "excluded from success/failed counts", policy_id, sorted(unrecognized),
-            )
-        return success, failed
+        out: List[Policy] = []
+        try:
+            for p in self._beta_graph.get_all("deviceManagement/configurationPolicies"):
+                template_label = self._endpoint_security_template_label(p)
+                if template_label is not None:
+                    continue  # Already handled by _collect_endpoint_security_policies
+
+                policy_id = p.get("id")
+                if not policy_id:
+                    continue
+
+                name = p.get("name") or p.get("displayName") or "Unnamed Settings Catalog Policy"
+
+                # Check assignment status — same logic as endpoint security
+                is_assigned = p.get("isAssigned")
+                if is_assigned is None:
+                    try:
+                        assignments = list(self._beta_graph.get_all(
+                            f"deviceManagement/configurationPolicies/{policy_id}/assignments"
+                        ))
+                        is_assigned = len(assignments) > 0
+                    except Exception:
+                        pass
+
+                if not is_assigned:
+                    logger.info("  Settings Catalog policy '%s' is not assigned — skipping setting-level parse", name)
+                    continue
+
+                # Fetch individual settings for this policy
+                try:
+                    settings = list(self._beta_graph.get_all(
+                        f"deviceManagement/configurationPolicies/{policy_id}/settings"
+                    ))
+                except Exception as e:
+                    logger.warning("  Could not fetch settings for Settings Catalog policy '%s': %s", name, e)
+                    continue
+
+                parsed = self._map_settings_catalog_settings(settings, name, p.get("lastModifiedDateTime"))
+                out.extend(parsed)
+                logger.info("  Settings Catalog policy '%s': %d recognized setting(s) of %d total",
+                            name, len(parsed), len(settings))
+
+        except Exception as e:
+            detail = getattr(getattr(e, "response", None), "text", None)
+            if detail:
+                logger.error("Settings Catalog policy collection failed: %s | Response: %s", e, detail[:500])
+            else:
+                logger.error("Settings Catalog policy collection failed: %s", e)
+            return out
+        logger.info("  Intune Settings Catalog policies parsed: %d record(s)", len(out))
+        return out
+
+    @classmethod
+    def _map_settings_catalog_settings(cls, settings: list, policy_name: str,
+                                        last_modified: Optional[str]) -> List[Policy]:
+        """Map individual settings from a Settings Catalog policy into
+        Policy records. Each setting's settingDefinitionId is checked
+        against _SETTINGS_CATALOG_KNOWN_SETTINGS — recognized settings
+        produce a Policy record with the correct policy_name for the
+        scorer; unrecognized ones are logged and skipped.
+        """
+        rows: List[Policy] = []
+        target = f"Settings Catalog: {policy_name}"
+
+        for s in settings:
+            instance = s.get("settingInstance") or {}
+            definition_id = (instance.get("settingDefinitionId") or "").lower()
+            if not definition_id:
+                continue
+
+            # Match against known settings by checking if the definition ID
+            # ends with any of the known suffixes. This handles variations
+            # in the prefix (device_vendor_msft_policy_config_ vs other
+            # possible prefixes) while still matching on the meaningful
+            # CSP area + setting name portion.
+            mapping = None
+            for suffix, mapped in cls._SETTINGS_CATALOG_KNOWN_SETTINGS.items():
+                if definition_id.endswith(suffix):
+                    mapping = mapped
+                    break
+
+            if mapping is None:
+                logger.debug("  Unrecognized Settings Catalog setting: %s", definition_id)
+                continue
+
+            policy_name_mapped, value_type = mapping
+
+            # Extract the actual value based on the setting instance type
+            value = cls._extract_settings_catalog_value(instance, value_type)
+            if value is None:
+                logger.debug("  Could not extract value for setting %s (type=%s)",
+                             definition_id, instance.get("@odata.type"))
+                continue
+
+            # Determine status based on value type and content
+            status = cls._settings_catalog_status(policy_name_mapped, value, value_type)
+
+            cmmc_control = cls._SETTINGS_CATALOG_CMMC_CONTROLS.get(policy_name_mapped, '')
+            desc = (f"Settings Catalog setting from '{policy_name}'"
+                    f"{f' ({cmmc_control})' if cmmc_control else ''}")
+
+            rows.append(Policy(
+                policy_name=policy_name_mapped,
+                policy_type="Intune Settings Catalog",
+                status=status,
+                target=target,
+                value=str(value),
+                description=desc,
+                last_applied=last_modified,
+            ))
+
+        return rows
+
+    @staticmethod
+    def _extract_settings_catalog_value(instance: dict, value_type: str) -> Any:
+        """Extract the actual value from a Settings Catalog settingInstance.
+
+        Settings Catalog settings use polymorphic value containers:
+        - simpleSettingValue for integers/strings
+        - choiceSettingValue for enum/boolean selections
+        - groupSettingCollectionValue for grouped settings (not parsed here)
+        """
+        odata_type = instance.get("@odata.type", "")
+
+        if "SimpleSettingInstance" in odata_type or value_type == 'integer':
+            simple_val = instance.get("simpleSettingValue") or {}
+            val = simple_val.get("value")
+            if val is not None:
+                try:
+                    return int(val)
+                except (TypeError, ValueError):
+                    return val
+
+        if "ChoiceSettingInstance" in odata_type or value_type == 'choice':
+            choice_val = instance.get("choiceSettingValue") or {}
+            val = choice_val.get("value", "")
+            return val
+
+        # Fallback: try both containers
+        for container_key in ("simpleSettingValue", "choiceSettingValue"):
+            container = instance.get(container_key)
+            if container and "value" in container:
+                return container["value"]
+
+        return None
+
+    @staticmethod
+    def _settings_catalog_status(policy_name: str, value: Any, value_type: str) -> str:
+        """Determine the status string for a Settings Catalog setting.
+
+        For numeric settings (integer), status is "Configured" — the
+        scorer's _policy_passes thresholds handle the actual pass/fail
+        evaluation based on the numeric value.
+
+        For choice settings (boolean-style), the value typically ends with
+        _1 (enabled) or _0 (disabled). Map those to Enabled/Disabled so
+        the scorer's generic fallback rule handles them correctly.
+        """
+        if value_type == 'integer':
+            # Numeric settings are evaluated by the scorer's thresholds,
+            # not by status string — use "Configured" to signal that a
+            # value is present without pre-judging pass/fail here.
+            return "Configured"
+
+        if value_type == 'choice':
+            val_str = str(value).lower()
+            # Choice values in the Settings Catalog typically end with
+            # _1 for "enabled/required" and _0 for "disabled/not required".
+            # Also handle plain "enabled"/"disabled" strings.
+            if val_str.endswith("_1") or "enabled" in val_str or "required" in val_str:
+                return "Enabled"
+            if val_str.endswith("_0") or "disabled" in val_str or "notconfigured" in val_str:
+                return "Disabled"
+            # Unrecognized choice value — log and mark as Configured
+            # (not scored) rather than guessing
+            return "Configured"
+
+        return "Configured"
