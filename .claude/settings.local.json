@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(xargs -0 python -m py_compile)",
+      "Bash(python -m py_compile src/cmmc_gatherer/collectors/cloud/intune_device_collector.py)",
+      "Bash(python -c \"import sys; sys.path.insert\\(0, 'src'\\); from cmmc_gatherer.collectors.cloud.intune_device_collector import IntuneDeviceCollector; print\\('INTUNE IMPORT OK'\\)\")",
+      "Bash(python -m py_compile src/cmmc_gatherer/orchestrator.py)",
+      "Bash(python -c \"import sys; sys.path.insert\\(0, 'src'\\); from cmmc_gatherer.orchestrator import TenantOrchestrator, TenantRunResult; print\\('ORCHESTRATOR IMPORT OK'\\)\")",
+      "Bash(python -m py_compile src/cmmc_gatherer/onprem/domain_config.py src/cmmc_gatherer/onprem/ldap_client.py src/cmmc_gatherer/collectors/onprem/ad_collector.py)",
+      "Bash(python -c \"import sys; sys.path.insert\\(0, 'src'\\); from cmmc_gatherer.onprem.domain_config import DomainConfig; from cmmc_gatherer.onprem.ldap_client import LdapClient; from cmmc_gatherer.collectors.onprem.ad_collector import ActiveDirectoryCollector; print\\('AD IMPORTS OK'\\)\")",
+      "Bash(python -m py_compile src/cmmc_gatherer/cloud/cloud_config.py src/cmmc_gatherer/orchestrator.py)",
+      "Bash(python -c \"import sys; sys.path.insert\\(0, 'src'\\); from cmmc_gatherer.cloud.cloud_config import TenantProfile; from cmmc_gatherer.orchestrator import TenantOrchestrator; from cmmc_gatherer.onprem.domain_config import DomainConfig; print\\('WIRING OK'\\)\")",
+      "Bash(python -m py_compile src/cmmc_gatherer/collectors/onprem/event_log_collector.py)"
+    ]
+  }
+}
