@@ -118,6 +118,7 @@ def load_tenants(
     app_section = data.get("app", {})
     shared_client_id: Optional[str] = app_section.get("client_id")
     shared_secret_ref: Optional[str] = app_section.get("secret_ref")
+    shared_cert_thumbprint: Optional[str] = app_section.get("cert_thumbprint")
 
     # ── Defaults ────────────────────────────────────────────────────
     defaults = data.get("defaults", {})
@@ -155,6 +156,7 @@ def load_tenants(
         # Per-client overrides fall back to shared/default values
         client_id = entry.get("client_id", shared_client_id)
         secret_ref = entry.get("secret_ref", shared_secret_ref)
+        cert_thumbprint = entry.get("cert_thumbprint", shared_cert_thumbprint)
         tenant_id = entry.get("tenant_id")
         national_cloud = _parse_cloud(entry["national_cloud"]) if "national_cloud" in entry else default_cloud
         planes = _parse_planes(entry["planes"]) if "planes" in entry else default_planes
@@ -178,6 +180,7 @@ def load_tenants(
             tenant_id=tenant_id,
             client_id=client_id,
             secret_ref=secret_ref,
+            cert_thumbprint=cert_thumbprint,
             domain_config=domain_config,
             asset_scope=asset_scope,
         )

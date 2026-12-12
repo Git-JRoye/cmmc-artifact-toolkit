@@ -261,6 +261,31 @@ PRACTICES: Dict[str, Practice] = {
         "Develop and implement plans of action designed to correct deficiencies "
         "and reduce or eliminate vulnerabilities in organizational systems.",
     ),
+
+    # ── Purview / Information Protection practices ──────────────────────
+    "AC.L2-3.1.3": Practice(
+        "AC.L2-3.1.3", "AC", 2, "CUI Flow Enforcement",
+        "Control the flow of CUI in accordance with approved authorizations.",
+    ),
+    "MP.L2-3.8.4": Practice(
+        "MP.L2-3.8.4", "MP", 2, "CUI Marking",
+        "Mark media with necessary CUI markings and distribution limitations.",
+    ),
+    "SC.L2-3.13.5": Practice(
+        "SC.L2-3.13.5", "SC", 2, "Public-Access System Separation",
+        "Implement subnetworks for publicly accessible system components that "
+        "are physically or logically separated from internal networks.",
+    ),
+    "AU.L2-3.3.4": Practice(
+        "AU.L2-3.3.4", "AU", 2, "Audit Logging Failure Alert",
+        "Alert in the event of an audit logging process failure.",
+    ),
+    "SC.L2-3.13.8": Practice(
+        "SC.L2-3.13.8", "SC", 2, "Data in Transit",
+        "Implement cryptographic mechanisms to prevent unauthorized disclosure "
+        "of CUI during transmission unless otherwise protected by alternative "
+        "physical safeguards.",
+    ),
 }
 
 EVIDENCE_MAP: List[EvidenceMapping] = [
@@ -465,6 +490,38 @@ EVIDENCE_MAP: List[EvidenceMapping] = [
         "MDE configuration and baseline assessments as security control effectiveness evidence",
         ["CA.L2-3.12.1"], Confidence.SUPPORTING,
     ),
+
+    # ── Purview Compliance Collector ────────────────────────────────────
+    EvidenceMapping(
+        "dlp_policies",
+        "Microsoft Purview DLP policies controlling CUI flow",
+        ["AC.L2-3.1.3", "SC.L2-3.13.5"], Confidence.DIRECT,
+    ),
+    EvidenceMapping(
+        "sensitivity_labels",
+        "Microsoft Information Protection sensitivity labels for CUI marking",
+        ["MP.L2-3.8.4"], Confidence.DIRECT,
+    ),
+    EvidenceMapping(
+        "sensitivity_label_encryption",
+        "Sensitivity labels with encryption/protection as evidence of data-in-transit control",
+        ["SC.L2-3.13.8", "SC.L2-3.13.16"], Confidence.SUPPORTING,
+    ),
+    EvidenceMapping(
+        "retention_labels",
+        "Microsoft Records Management retention labels for audit record retention",
+        ["AU.L2-3.3.1"], Confidence.SUPPORTING,
+    ),
+    EvidenceMapping(
+        "unified_audit_logging",
+        "Microsoft 365 unified audit logging configuration status",
+        ["AU.L2-3.3.1", "AU.L2-3.3.4"], Confidence.DIRECT,
+    ),
+    EvidenceMapping(
+        "defender_office_365",
+        "Microsoft Defender for Office 365 email security configuration",
+        ["SC.L1-3.13.1", "SI.L1-3.14.2"], Confidence.SUPPORTING,
+    ),
 ]
 
 _EVIDENCE_BY_KEY: Dict[str, EvidenceMapping] = {e.evidence_key: e for e in EVIDENCE_MAP}
@@ -523,6 +580,27 @@ _POLICY_TYPE_TO_CONTROLS: Dict[str, List[tuple]] = {
         ("CM.L2-3.4.2", Confidence.SUPPORTING),   # security baseline configuration
         ("SI.L1-3.14.2", Confidence.SUPPORTING),   # AV/EDR policy enforcement
         ("SC.L1-3.13.1", Confidence.SUPPORTING),   # firewall policy enforcement
+    ],
+    # ── Purview / Defender for Office 365 ───────────────────────────────
+    "DLP Policy": [
+        ("AC.L2-3.1.3", Confidence.DIRECT),       # CUI flow enforcement
+        ("SC.L2-3.13.5", Confidence.SUPPORTING),   # boundary CUI protection
+    ],
+    "Sensitivity Label": [
+        ("MP.L2-3.8.4", Confidence.DIRECT),        # CUI marking
+        ("SC.L2-3.13.16", Confidence.SUPPORTING),   # data-at-rest (encryption labels)
+        ("SC.L2-3.13.8", Confidence.SUPPORTING),    # data-in-transit (encryption labels)
+    ],
+    "Retention Label": [
+        ("AU.L2-3.3.1", Confidence.SUPPORTING),    # audit record retention
+    ],
+    "Audit Configuration": [
+        ("AU.L2-3.3.1", Confidence.DIRECT),        # audit log existence
+        ("AU.L2-3.3.4", Confidence.SUPPORTING),    # audit logging failure alerting
+    ],
+    "Email Security Configuration": [
+        ("SC.L1-3.13.1", Confidence.SUPPORTING),   # boundary protection (email)
+        ("SI.L1-3.14.2", Confidence.SUPPORTING),   # malware protection (attachments)
     ],
 }
 

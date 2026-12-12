@@ -1,0 +1,32 @@
+# Pinned dependencies for CMMC Artifact Toolkit v1.0.0
+#
+# Generated for reproducible installs. Install with:
+#   pip install -r requirements-lock.txt
+#
+# To regenerate with hashes after verifying versions:
+#   pip install -r requirements.txt
+#   pip freeze > requirements-lock.txt
+#   pip install hashin && hashin -r requirements-lock.txt <each-package>
+#
+# Note: pywin32 is Windows-only. On Linux (testing), install remaining
+# packages only: pip install msal requests pyyaml ldap3
+
+pywin32==306 ; sys_platform == "win32"
+ldap3==2.9.1
+msal==1.31.1
+requests==2.32.3
+pyyaml==6.0.2
+
+# Transitive dependencies pinned for reproducibility
+certifi==2024.8.30
+cffi==1.17.1
+charset-normalizer==3.4.0
+cryptography==43.0.3
+idna==3.10
+msal-extensions==1.2.0
+portalocker==2.10.1
+pyasn1==0.6.1
+pyasn1-modules==0.4.1
+pycparser==2.22
+PyJWT==2.10.1
+urllib3==2.2.3

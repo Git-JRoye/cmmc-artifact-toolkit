@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
 from .cloud.cloud_config import Plane, TenantProfile
-from .cloud.graph import GraphClient, MdeClient, build_auth_provider
+from .cloud.graph import GraphClient, MdeClient, build_auth_provider, AssertionResolver
 from .collectors.cloud.cloud_event_collector import CloudSecurityEventCollector
 from .collectors.cloud.cloud_policy_collector import CloudPolicyCollector
 from .collectors.cloud.defender_device_collector import DefenderDeviceCollector
@@ -34,6 +34,7 @@ from .collectors.cloud.service_principal_collector import ServicePrincipalCollec
 from .collectors.cloud.intune_rbac_collector import IntuneRbacCollector
 from .collectors.cloud.intune_device_collector import IntuneDeviceCollector
 from .collectors.cloud.mde_vulnerability_collector import MdeVulnerabilityCollector
+from .collectors.cloud.purview_compliance_collector import PurviewComplianceCollector
 from .collectors.onprem.ad_collector import ActiveDirectoryCollector
 from .collectors.onprem.endpoint_collector import EndpointCollector
 from .collectors.onprem.event_log_collector import EventLogCollector
@@ -45,6 +46,7 @@ from .collection_health import CollectionHealthRecorder, HealthLogEntry
 logger = logging.getLogger(__name__)
 
 SecretResolver = Callable[[str], str]
+# AssertionResolver is imported from graph.py
 
 
 @dataclass
@@ -61,8 +63,14 @@ class TenantRunResult:
 class TenantOrchestrator:
     """Runs the correct collectors for each configured tenant."""
 
-    def __init__(self, secret_resolver: SecretResolver, demo: bool = False):
+    def __init__(
+        self,
+        secret_resolver: Optional[SecretResolver] = None,
+        assertion_resolver: Optional[AssertionResolver] = None,
+        demo: bool = False,
+    ):
         self.secret_resolver = secret_resolver
+        self.assertion_resolver = assertion_resolver
         self.demo = demo  # forces on-prem endpoint collector into demo mode; no cloud equivalent needed
 
     def run_all(self, profiles: List[TenantProfile]) -> Dict[str, TenantRunResult]:
@@ -342,7 +350,11 @@ class TenantOrchestrator:
     def _run_cloud(self, profile: TenantProfile):
         """Build a Graph client for this tenant's cloud/auth, then run cloud collectors."""
         errors: List[str] = []
-        auth = build_auth_provider(profile.auth_method, self.secret_resolver)
+        auth = build_auth_provider(
+            profile.auth_method,
+            secret_resolver=self.secret_resolver,
+            assertion_resolver=self.assertion_resolver,
+        )
         graph = GraphClient(profile, auth)
 
         endpoints: List = []
@@ -361,7 +373,11 @@ class TenantOrchestrator:
         # are never conditionally absent depending on what happened here.
         mde_client = None
         try:
-            mde_client = MdeClient(profile, self.secret_resolver)
+            mde_client = MdeClient(
+                profile,
+                secret_resolver=self.secret_resolver,
+                assertion_resolver=self.assertion_resolver,
+            )
         except Exception as e:
             logger.error("[%s] MDE client auth failed: %s", profile.tenant_key, e)
             errors.append(f"mde_auth: {e}")
@@ -438,6 +454,17 @@ class TenantOrchestrator:
         except Exception as e:
             logger.error("[%s] Cloud policy collector failed: %s", profile.tenant_key, e)
             errors.append(f"cloud_policies: {e}")
+
+        # -- Purview & Defender for Office 365 --
+        # DLP policies, sensitivity labels, retention labels, audit config,
+        # and Defender for Office 365 license/policy availability. Non-fatal
+        # if the tenant lacks a Purview/E5 license — the collector logs
+        # warnings and returns partial data for whatever endpoints respond.
+        try:
+            policies += PurviewComplianceCollector(graph).collect()
+        except Exception as e:
+            logger.error("[%s] Purview compliance collector failed: %s", profile.tenant_key, e)
+            errors.append(f"purview: {e}")
 
         # Merge MDE alerts/incidents and vulnerability findings into the main
         # events list — they flow into ArtifactCollection.security_events but

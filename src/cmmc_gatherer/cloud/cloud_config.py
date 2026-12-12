@@ -14,19 +14,11 @@ NOTE: Endpoints below are correct to the best of current knowledge but the gov
 cloud boundaries evolve — verify against Microsoft's "national cloud deployment"
 documentation before production use, especially for GCC High / DoD.
 
-HONEST CONFIDENCE NOTE on mde_base (Microsoft Defender for Endpoint API):
-the commercial/GCC value (api.securitycenter.microsoft.com) is a real,
-well-documented, stable MDE API host — low risk. The GCC High and DoD
-values are NOT independently verified, and — unlike every other pair of
-gov-cloud endpoints in this file, which use genuinely different hostnames
-for GCC High vs. DoD (graph.microsoft.us vs. dod-graph.microsoft.us,
-login.microsoftonline.us shared) — both currently point at the exact same
-host (api-gcc.securitycenter.microsoft.us). That symmetry is suspicious
-given the pattern everywhere else in this file, not reassuring: verify
-the real DoD MDE API host against current Microsoft documentation before
-this is ever used against an actual DoD tenant. Pointing a DoD tenant's
-requests at the wrong national-cloud boundary is a real compliance
-concern, not just a bug to fix later.
+MDE API hosts by national cloud (Microsoft Defender for Endpoint):
+  Commercial : api.securitycenter.microsoft.com
+  GCC        : api-gcc.securitycenter.microsoft.us
+  GCC High   : api-gov.securitycenter.microsoft.us
+  DoD        : api-gov.securitycenter.microsoft.us  (shares the gov host with GCC High)
 """
 
 from dataclasses import dataclass, field
@@ -50,7 +42,7 @@ class CloudEndpoints:
     (MDE) API base for a national cloud."""
     graph_base: str
     authority_host: str  # host only; tenant id is appended per request
-    mde_base: str        # Microsoft Defender for Endpoint API base — see module HONEST CONFIDENCE NOTE
+    mde_base: str        # Microsoft Defender for Endpoint API base — see module docstring for host list
 
     def authority(self, tenant_id: str) -> str:
         return f"https://{self.authority_host}/{tenant_id}"
@@ -67,16 +59,17 @@ class CloudEndpoints:
         return [f"{self.mde_base}/.default"]
 
 
-# GCC uses the *commercial* endpoints; only GCC High and DoD move to the gov cloud.
+# GCC uses commercial Graph/login endpoints but has its own MDE API host.
+# GCC High and DoD share the gov MDE host (api-gov) with their own Graph endpoints.
 NATIONAL_CLOUDS: Dict[NationalCloud, CloudEndpoints] = {
     NationalCloud.COMMERCIAL: CloudEndpoints("https://graph.microsoft.com", "login.microsoftonline.com",
                                               "https://api.securitycenter.microsoft.com"),
     NationalCloud.GCC:        CloudEndpoints("https://graph.microsoft.com", "login.microsoftonline.com",
-                                              "https://api.securitycenter.microsoft.com"),
-    NationalCloud.GCC_HIGH:   CloudEndpoints("https://graph.microsoft.us", "login.microsoftonline.us",
                                               "https://api-gcc.securitycenter.microsoft.us"),
+    NationalCloud.GCC_HIGH:   CloudEndpoints("https://graph.microsoft.us", "login.microsoftonline.us",
+                                              "https://api-gov.securitycenter.microsoft.us"),
     NationalCloud.DOD:        CloudEndpoints("https://dod-graph.microsoft.us", "login.microsoftonline.us",
-                                              "https://api-gcc.securitycenter.microsoft.us"),  # UNVERIFIED — see module docstring
+                                              "https://api-gov.securitycenter.microsoft.us"),
 }
 
 
@@ -104,13 +97,19 @@ class TenantProfile:
     # runtime via secret_ref — never store the secret value in the profile.
     tenant_id: Optional[str] = None       # Entra directory (tenant) GUID
     client_id: Optional[str] = None       # app registration (application) id
-    secret_ref: Optional[str] = None      # key into your vault/secret store
+    secret_ref: Optional[str] = None      # key into your vault/secret store (secret mode only)
+    cert_thumbprint: Optional[str] = None # SHA-1 thumbprint of the app cert (cert mode only)
 
     domain_config: Optional[DomainConfig] = None  # on-prem AD connection details, if runs_onprem()
     asset_scope: Optional[AssetScope] = None      # CMMC asset categorization for this tenant; None = everything is CUI_ASSET (fully assessed)
 
     def endpoints(self) -> CloudEndpoints:
         return NATIONAL_CLOUDS[self.national_cloud]
+
+    def uses_cert_auth(self) -> bool:
+        """True when this tenant authenticates via certificate (client assertion)
+        rather than client secret."""
+        return bool(self.cert_thumbprint)
 
     def runs_cloud(self) -> bool:
         return Plane.CLOUD in self.planes
@@ -162,9 +161,22 @@ class TenantProfile:
                 f"at least one of {[p.value for p in Plane]}."
             )
         if self.runs_cloud():
-            missing = [f for f in ("tenant_id", "client_id", "secret_ref") if not getattr(self, f)]
+            # tenant_id and client_id are always required for cloud
+            missing = [f for f in ("tenant_id", "client_id") if not getattr(self, f)]
             if missing:
                 raise ValueError(
                     f"Tenant '{self.tenant_key}' has Plane.CLOUD in its planes list but is "
                     f"missing required field(s): {', '.join(missing)}."
+                )
+            # Exactly one credential method: secret_ref OR cert_thumbprint
+            has_secret = bool(self.secret_ref)
+            has_cert = bool(self.cert_thumbprint)
+            if not has_secret and not has_cert:
+                raise ValueError(
+                    f"Tenant '{self.tenant_key}': cloud plane requires either "
+                    f"secret_ref (client-secret mode) or cert_thumbprint (certificate mode)."
+                )
+            if has_secret and has_cert:
+                raise ValueError(
+                    f"Tenant '{self.tenant_key}': specify secret_ref OR cert_thumbprint, not both."
                 )

@@ -132,9 +132,13 @@ dmypy.json
 .DS_Store
 Thumbs.db
 
+# Claude Code — local settings and agent state (never commit)
+.claude/
+
 # Project specific
 artifacts/
 reports/
+runs/
 *.html
 *.csv
 *.xml

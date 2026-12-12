@@ -15,9 +15,15 @@ below for why it isn't just "GraphClient with a different base URL."
 
 Requires: msal, requests  (add both to requirements.txt)
 
-The secret resolver is intentionally injected. Do NOT read secrets from the
-profile or the environment implicitly — pass a callable that looks them up in
-your vault, keyed by ``profile.secret_ref``.
+Credential resolution is intentionally injected. Do NOT read secrets from the
+profile or the environment implicitly:
+  - **Secret mode**: pass a ``SecretResolver`` that looks up ``profile.secret_ref``
+    in your vault and returns the client-secret string.
+  - **Certificate mode**: pass an ``AssertionResolver`` that takes
+    ``profile.cert_thumbprint`` and returns a signed JWT client assertion
+    (typically produced by the PowerShell wrapper via Windows CNG / TPM).
+Both modes flow through ``_acquire_msal_token`` — the single place where
+MSAL credential handling lives for Graph and MDE alike.
 """
 
 import logging
@@ -29,6 +35,78 @@ from .cloud_config import AuthMethod, TenantProfile
 logger = logging.getLogger(__name__)
 
 SecretResolver = Callable[[str], str]  # secret_ref -> secret value
+AssertionResolver = Callable[[str], str]  # cert_thumbprint -> JWT assertion string
+
+
+def _acquire_msal_token(
+    profile: TenantProfile,
+    scopes: List[str],
+    secret_resolver: Optional[SecretResolver] = None,
+    assertion_resolver: Optional[AssertionResolver] = None,
+    resource_label: str = "Graph",
+) -> str:
+    """Shared MSAL client-credentials token acquisition — the ONE place
+    credential handling lives for both Graph and MDE.
+
+    Two credential modes, selected by what the TenantProfile has set:
+
+    - **Secret mode** (profile.secret_ref is set): secret_resolver resolves
+      the ref to a plain client-secret string.  Used for commercial testing.
+    - **Certificate mode** (profile.cert_thumbprint is set): assertion_resolver
+      resolves the thumbprint to a signed JWT client assertion.  In production
+      the PowerShell wrapper signs this via Windows CNG / TPM and passes the
+      JWT string to Python.
+
+    MSAL receives either a plain string (secret) or
+    ``{"client_assertion": "<jwt>"}`` (cert) as ``client_credential``.
+    """
+    import msal  # imported lazily so on-prem-only runs don't need it
+
+    if not (profile.tenant_id and profile.client_id):
+        raise ValueError(
+            "{}: tenant_id and client_id are required".format(profile.tenant_key)
+        )
+
+    ep = profile.endpoints()
+
+    # Build the credential argument for MSAL
+    if profile.uses_cert_auth():
+        if not assertion_resolver:
+            raise ValueError(
+                "{}: cert_thumbprint is set but no assertion_resolver was provided".format(
+                    profile.tenant_key
+                )
+            )
+        credential = {"client_assertion": assertion_resolver(profile.cert_thumbprint)}
+    else:
+        if not secret_resolver:
+            raise ValueError(
+                "{}: secret_ref is set but no secret_resolver was provided".format(
+                    profile.tenant_key
+                )
+            )
+        if not profile.secret_ref:
+            raise ValueError(
+                "{}: secret_ref is required in secret mode".format(profile.tenant_key)
+            )
+        credential = secret_resolver(profile.secret_ref)
+
+    app = msal.ConfidentialClientApplication(
+        client_id=profile.client_id,
+        authority=ep.authority(profile.tenant_id),
+        client_credential=credential,
+    )
+    result = app.acquire_token_for_client(scopes=scopes)
+    if "access_token" not in result:
+        raise RuntimeError(
+            "{}: {} token request failed: {} - {}".format(
+                profile.tenant_key,
+                resource_label,
+                result.get("error"),
+                result.get("error_description"),
+            )
+        )
+    return result["access_token"]
 
 
 class GraphAuthProvider(ABC):
@@ -76,28 +154,23 @@ class AppRegistrationAuth(GraphAuthProvider):
     that specific cloud, regardless of which pattern you use elsewhere.
     """
 
-    def __init__(self, secret_resolver: SecretResolver):
-        self._resolve_secret = secret_resolver
+    def __init__(
+        self,
+        secret_resolver: Optional[SecretResolver] = None,
+        assertion_resolver: Optional[AssertionResolver] = None,
+    ):
+        self._secret_resolver = secret_resolver
+        self._assertion_resolver = assertion_resolver
 
     def get_token(self, profile: TenantProfile) -> str:
-        import msal  # imported lazily so on-prem-only runs don't need it
-
-        if not (profile.tenant_id and profile.client_id and profile.secret_ref):
-            raise ValueError(f"{profile.tenant_key}: tenant_id, client_id and secret_ref are required")
-
         ep = profile.endpoints()
-        app = msal.ConfidentialClientApplication(
-            client_id=profile.client_id,
-            authority=ep.authority(profile.tenant_id),
-            client_credential=self._resolve_secret(profile.secret_ref),
+        return _acquire_msal_token(
+            profile,
+            scopes=ep.default_scope(),
+            secret_resolver=self._secret_resolver,
+            assertion_resolver=self._assertion_resolver,
+            resource_label="Graph",
         )
-        result = app.acquire_token_for_client(scopes=ep.default_scope())
-        if "access_token" not in result:
-            raise RuntimeError(
-                f"{profile.tenant_key}: token request failed: "
-                f"{result.get('error')} - {result.get('error_description')}"
-            )
-        return result["access_token"]
 
 
 class GdapAuth(GraphAuthProvider):
@@ -120,15 +193,20 @@ class InteractiveAuth(GraphAuthProvider):
         raise NotImplementedError("Interactive auth not yet implemented")
 
 
-def build_auth_provider(method: AuthMethod, secret_resolver: SecretResolver) -> GraphAuthProvider:
+def build_auth_provider(
+    method: AuthMethod,
+    secret_resolver: Optional[SecretResolver] = None,
+    assertion_resolver: Optional[AssertionResolver] = None,
+) -> GraphAuthProvider:
     """Factory: pick the provider for a tenant's configured auth method."""
     if method == AuthMethod.APP_REGISTRATION:
-        return AppRegistrationAuth(secret_resolver)
+        return AppRegistrationAuth(secret_resolver=secret_resolver,
+                                   assertion_resolver=assertion_resolver)
     if method == AuthMethod.GDAP:
         return GdapAuth()
     if method == AuthMethod.INTERACTIVE:
         return InteractiveAuth()
-    raise ValueError(f"Unknown auth method: {method}")
+    raise ValueError("Unknown auth method: {}".format(method))
 
 
 class MdeClient:
@@ -162,45 +240,39 @@ class MdeClient:
     information to correct from, not evidence the overall approach is wrong.
     """
 
-    def __init__(self, profile: TenantProfile, secret_resolver: SecretResolver):
+    def __init__(
+        self,
+        profile: TenantProfile,
+        secret_resolver: Optional[SecretResolver] = None,
+        assertion_resolver: Optional[AssertionResolver] = None,
+    ):
         if profile.auth_method != AuthMethod.APP_REGISTRATION:
             raise NotImplementedError(
-                f"MDE auth method {profile.auth_method} is not implemented — "
-                f"only AuthMethod.APP_REGISTRATION is supported today, same as Graph auth."
+                "MDE auth method {} is not implemented — "
+                "only AuthMethod.APP_REGISTRATION is supported today, same as Graph auth.".format(
+                    profile.auth_method
+                )
             )
         self.profile = profile
-        self._resolve_secret = secret_resolver
+        self._secret_resolver = secret_resolver
+        self._assertion_resolver = assertion_resolver
         self.base = profile.endpoints().mde_base
         self._token: Optional[str] = None
 
     def _headers(self) -> Dict[str, str]:
         if self._token is None:
             self._token = self._acquire_token()
-        return {"Authorization": f"Bearer {self._token}", "Accept": "application/json"}
+        return {"Authorization": "Bearer {}".format(self._token), "Accept": "application/json"}
 
     def _acquire_token(self) -> str:
-        import msal  # imported lazily, same reasoning as AppRegistrationAuth.get_token
-
-        profile = self.profile
-        if not (profile.tenant_id and profile.client_id and profile.secret_ref):
-            raise ValueError(f"{profile.tenant_key}: tenant_id, client_id and secret_ref are required")
-
-        ep = profile.endpoints()
-        app = msal.ConfidentialClientApplication(
-            client_id=profile.client_id,
-            authority=ep.authority(profile.tenant_id),
-            client_credential=self._resolve_secret(profile.secret_ref),
+        ep = self.profile.endpoints()
+        return _acquire_msal_token(
+            self.profile,
+            scopes=ep.mde_scope(),
+            secret_resolver=self._secret_resolver,
+            assertion_resolver=self._assertion_resolver,
+            resource_label="MDE",
         )
-        # Same tenant authority as Graph auth, but a token requested FOR the
-        # MDE resource instead of Graph — this is the one, deliberate
-        # difference from AppRegistrationAuth.get_token above.
-        result = app.acquire_token_for_client(scopes=ep.mde_scope())
-        if "access_token" not in result:
-            raise RuntimeError(
-                f"{profile.tenant_key}: MDE token request failed: "
-                f"{result.get('error')} - {result.get('error_description')}"
-            )
-        return result["access_token"]
 
     def get_all(self, path: str, params: Optional[Dict[str, str]] = None) -> Iterator[Dict[str, Any]]:
         """Yield every item across all pages of an MDE list endpoint (e.g.

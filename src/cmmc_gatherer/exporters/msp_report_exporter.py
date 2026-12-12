@@ -108,7 +108,9 @@ logger = logging.getLogger(__name__)
 # Shared between coverage-note detection and Assessment Scope generation, so
 # a cloud-sourced policy/event record is never mistaken for an on-prem one
 # (or vice versa) in either place.
-_CLOUD_POLICY_TYPES = ('Conditional Access', 'Intune Configuration Profile')
+_CLOUD_POLICY_TYPES = ('Conditional Access', 'Intune Configuration Profile',
+                       'DLP Policy', 'Sensitivity Label', 'Retention Label',
+                       'Audit Configuration', 'Email Security Configuration')
 _CLOUD_EVENT_SOURCES = ('Entra Sign-In Logs', 'Entra Directory Audit Logs', 'Microsoft Graph Security Alerts',
                         'Intune Device Sanitization Events', 'Microsoft Defender for Endpoint Alerts',
                         'MDE Incidents', 'MDE Threat & Vulnerability Management')
@@ -818,6 +820,7 @@ class MSPReportExporter(ExporterBase):
         html += self._generate_software_summary_link_html(artifacts, present_evidence, software_href)
         html += self._generate_mde_alerts_html(artifacts, present_evidence)
         html += self._generate_mde_vulnerabilities_html(artifacts, present_evidence)
+        html += self._generate_purview_compliance_html(artifacts, present_evidence)
         html += self._generate_security_events_html(artifacts, present_evidence)
 
         scope_items = []
@@ -841,6 +844,16 @@ class MSPReportExporter(ExporterBase):
             scope_items.append("Entra Conditional Access policy configuration")
         if any(p.policy_type == 'Intune Configuration Profile' for p in artifacts.policies):
             scope_items.append("Intune device configuration profile deployment status")
+        if any(p.policy_type == 'DLP Policy' for p in artifacts.policies):
+            scope_items.append("Microsoft Purview Data Loss Prevention policy configuration")
+        if any(p.policy_type == 'Sensitivity Label' for p in artifacts.policies):
+            scope_items.append("Microsoft Information Protection sensitivity label configuration")
+        if any(p.policy_type == 'Retention Label' for p in artifacts.policies):
+            scope_items.append("Microsoft Records Management retention label configuration")
+        if any(p.policy_type == 'Audit Configuration' for p in artifacts.policies):
+            scope_items.append("Microsoft 365 unified audit logging configuration")
+        if any(p.policy_type == 'Email Security Configuration' for p in artifacts.policies):
+            scope_items.append("Microsoft Defender for Office 365 email security configuration")
         if any((o.attributes or {}).get('source') == 'entra' for o in artifacts.ad_objects):
             scope_items.append("Entra ID identity and access configuration")
         if any((o.attributes or {}).get('source') != 'entra' for o in artifacts.ad_objects):
@@ -1038,6 +1051,25 @@ class MSPReportExporter(ExporterBase):
         # MDE TVM — vulnerability management program evidence
         if any(e.source == 'MDE Threat & Vulnerability Management' for e in artifacts.security_events):
             present.append('mde_vulnerability_findings')
+
+        # ── Purview / Defender for Office 365 ───────────────────────────
+        if any(p.policy_type == 'DLP Policy' for p in artifacts.policies):
+            present.append('dlp_policies')
+        if any(p.policy_type == 'Sensitivity Label' for p in artifacts.policies):
+            present.append('sensitivity_labels')
+            # Encryption-bearing labels are a separate evidence key (they
+            # support data-in-transit and data-at-rest practices)
+            if any(p.policy_type == 'Sensitivity Label' and
+                   p.description and 'protection enabled' in (p.description or '').lower()
+                   for p in artifacts.policies):
+                present.append('sensitivity_label_encryption')
+        if any(p.policy_type == 'Retention Label' for p in artifacts.policies):
+            present.append('retention_labels')
+        if any(p.policy_type == 'Audit Configuration' and p.status == 'Enabled'
+               for p in artifacts.policies):
+            present.append('unified_audit_logging')
+        if any(p.policy_type == 'Email Security Configuration' for p in artifacts.policies):
+            present.append('defender_office_365')
 
         return present
 
@@ -1549,13 +1581,18 @@ class MSPReportExporter(ExporterBase):
 
     @staticmethod
     def _software_table_rows_html(grouped: Dict[tuple, List[str]]) -> str:
+        na_span = '<span class="na">N/A</span>'
+        unknown_span = '<span class="na">Unknown</span>'
         rows = []
         for (name, version, publisher), hosts in sorted(grouped.items(), key=lambda kv: kv[0][0].lower()):
             unique_hosts = sorted(set(hosts))
+            ver_cell = version or na_span
+            pub_cell = publisher or unknown_span
+            host_list = ', '.join(unique_hosts)
             rows.append(
-                f"                <tr><td>{name}</td><td>{version or '<span class=\"na\">N/A</span>'}</td>"
-                f"<td>{publisher or '<span class=\"na\">Unknown</span>'}</td>"
-                f"<td>{', '.join(unique_hosts)}</td></tr>\n"
+                f"                <tr><td>{name}</td><td>{ver_cell}</td>"
+                f"<td>{pub_cell}</td>"
+                f"<td>{host_list}</td></tr>\n"
             )
         return "".join(rows)
 
@@ -1663,8 +1700,9 @@ class MSPReportExporter(ExporterBase):
         if grant_failed:
             grant_cell = '<span class="status-warn">Lookup failed</span>'
         elif permission_names:
+            hp_badge = ' <span class="badge supporting">HIGH PRIVILEGE</span>'
             items = "".join(
-                f"<li>{p}{' <span class=\"badge supporting\">HIGH PRIVILEGE</span>' if p in high_priv else ''}</li>"
+                f"<li>{p}{hp_badge if p in high_priv else ''}</li>"
                 for p in sorted(permission_names)
             )
             grant_cell = (
@@ -2222,6 +2260,122 @@ class MSPReportExporter(ExporterBase):
 """
         return html
 
+    def _generate_purview_compliance_html(self, artifacts: Any, present_evidence: List[str]) -> str:
+        """Microsoft Purview & Defender for Office 365 compliance evidence.
+
+        Renders DLP policies, sensitivity labels, retention labels, audit log
+        configuration, and Defender for Office 365 policy availability as a
+        dedicated report section — these are information-protection controls
+        distinct from the endpoint/identity policies in the main policy table.
+        """
+        purview_types = ('DLP Policy', 'Sensitivity Label', 'Retention Label',
+                         'Audit Configuration', 'Email Security Configuration')
+        purview_policies = [p for p in artifacts.policies if p.policy_type in purview_types]
+
+        if not purview_policies:
+            return ""
+
+        badge = self._satisfies_badge_html(
+            ['dlp_policies', 'sensitivity_labels', 'sensitivity_label_encryption',
+             'retention_labels', 'unified_audit_logging', 'defender_office_365'],
+            present_evidence,
+        )
+
+        html = f"""        <div class="section" id="sec-purview-compliance">
+            <h2>Information Protection &amp; Compliance (Purview / Defender for Office 365)</h2>
+            {badge}
+            <p>Microsoft Purview and Defender for Office 365 configuration evidence showing
+            data loss prevention, sensitivity labeling, records management, audit logging,
+            and email security controls.</p>
+"""
+        # ── DLP Policies ────────────────────────────────────────────
+        dlp_policies = [p for p in purview_policies if p.policy_type == 'DLP Policy']
+        if dlp_policies:
+            html += f"""
+            <h3>Data Loss Prevention Policies ({len(dlp_policies)})</h3>
+            <table>
+                <tr><th>Policy Name</th><th>Status</th><th>Details</th></tr>
+"""
+            for p in dlp_policies:
+                status_class = 'pass' if p.status == 'Enabled' else 'fail'
+                html += (
+                    f"                <tr><td>{p.policy_name}</td>"
+                    f"<td class=\"{status_class}\">{p.status}</td>"
+                    f"<td>{p.description or ''}</td></tr>\n"
+                )
+            html += "            </table>\n"
+
+        # ── Sensitivity Labels ──────────────────────────────────────
+        sensitivity_labels = [p for p in purview_policies if p.policy_type == 'Sensitivity Label']
+        if sensitivity_labels:
+            html += f"""
+            <h3>Sensitivity Labels ({len(sensitivity_labels)})</h3>
+            <table>
+                <tr><th>Label Name</th><th>Status</th><th>Details</th></tr>
+"""
+            for p in sensitivity_labels:
+                status_class = 'pass' if p.status == 'Enabled' else 'fail'
+                html += (
+                    f"                <tr><td>{p.policy_name}</td>"
+                    f"<td class=\"{status_class}\">{p.status}</td>"
+                    f"<td>{p.description or ''}</td></tr>\n"
+                )
+            html += "            </table>\n"
+
+        # ── Retention Labels ────────────────────────────────────────
+        retention_labels = [p for p in purview_policies if p.policy_type == 'Retention Label']
+        if retention_labels:
+            html += f"""
+            <h3>Retention Labels ({len(retention_labels)})</h3>
+            <table>
+                <tr><th>Label Name</th><th>Status</th><th>Details</th></tr>
+"""
+            for p in retention_labels:
+                status_class = 'pass' if p.status == 'Enabled' else ('neutral' if p.status == 'Not Applied' else 'fail')
+                html += (
+                    f"                <tr><td>{p.policy_name}</td>"
+                    f"<td class=\"{status_class}\">{p.status}</td>"
+                    f"<td>{p.description or ''}</td></tr>\n"
+                )
+            html += "            </table>\n"
+
+        # ── Audit Log Configuration ─────────────────────────────────
+        audit_config = [p for p in purview_policies if p.policy_type == 'Audit Configuration']
+        if audit_config:
+            html += "\n            <h3>Audit Log Configuration</h3>\n"
+            for p in audit_config:
+                status_class = 'pass' if p.status == 'Enabled' else ('fail' if p.status == 'Disabled' else 'neutral')
+                html += (
+                    f"            <p><strong>{p.policy_name}:</strong> "
+                    f"<span class=\"{status_class}\">{p.status}</span>"
+                    f" &mdash; {p.description or ''}</p>\n"
+                )
+
+        # ── Defender for Office 365 ─────────────────────────────────
+        email_config = [p for p in purview_policies if p.policy_type == 'Email Security Configuration']
+        if email_config:
+            html += f"""
+            <h3>Defender for Office 365 / Email Security</h3>
+            <table>
+                <tr><th>Policy</th><th>Status</th><th>Details</th></tr>
+"""
+            for p in email_config:
+                if p.status == 'Licensed':
+                    status_class = 'pass'
+                elif p.status == 'Requires PowerShell':
+                    status_class = 'neutral'
+                else:
+                    status_class = 'fail'
+                html += (
+                    f"                <tr><td>{p.policy_name}</td>"
+                    f"<td class=\"{status_class}\">{p.status}</td>"
+                    f"<td>{p.description or ''}</td></tr>\n"
+                )
+            html += "            </table>\n"
+
+        html += "        </div>\n"
+        return html
+
     def _generate_security_events_html(self, artifacts: Any, present_evidence: List[str]) -> str:
         """Security events section showing a summary by level/source plus
         a small evidence sample from each severity group (Critical/Error,
@@ -2276,10 +2430,13 @@ class MSPReportExporter(ExporterBase):
             msg = (e.message or '').replace('\r\n', ' ').replace('\n', ' ')
             if len(msg) > 150:
                 msg = msg[:150] + "…"
+            na_span = '<span class="na">N/A</span>'
+            user_cell = e.user or na_span
+            level_span = f'<span class="{level_color}">{e.level}</span>'
             return (
                 f"                <tr><td>{e.timestamp}</td><td>{e.source}</td>"
-                f"<td><span class=\"{level_color}\">{e.level}</span></td>"
-                f"<td>{e.user or '<span class=\"na\">N/A</span>'}</td><td>{msg}</td></tr>\n"
+                f"<td>{level_span}</td>"
+                f"<td>{user_cell}</td><td>{msg}</td></tr>\n"
             )
 
         # Build disclosure text
